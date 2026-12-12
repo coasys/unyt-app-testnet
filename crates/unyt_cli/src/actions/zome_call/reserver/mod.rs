@@ -1,6 +1,8 @@
+mod author_chain;
+
 use super::Transactor;
 use crate::CommonOpts;
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use ham::{
     connect_with_backoff, install_shutdown_handler, is_connection_error, BackoffConfig, Ham,
     HamConfig,
@@ -8,9 +10,9 @@ use ham::{
 use holochain_types::dna::{ActionHash, ActionHashB64, AgentPubKey, AgentPubKeyB64};
 use holochain_types::prelude::{GetStrategy, Link, Record, Timestamp};
 use rave_engine::prelude::rhai_functions::prelude::seconds_before;
-use rave_engine::reserve::ReserveUnits;
+use rave_engine::reserve::{allowance, fixed_value, ApprovedList, Counted, ReserveUnits};
 use rave_engine::types::entries::{
-    GlobalDefinitionExt, Instruction, LaneDefinition, LaneExt, RAVEExecuteInputs,
+    DataBlobExt, GlobalDefinitionExt, LaneDefinition, LaneExt, RAVEExecuteInputs,
     SmartAgreementExt, EXECUTED_TIMESTAMP_TOLERANCE,
 };
 use rave_engine::types::{
@@ -23,6 +25,7 @@ use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::time::Duration;
 use tracing::warn;
+use zfuel::fuel::ZFuel;
 
 const HISTORY_PAGE: u32 = 50;
 
@@ -32,14 +35,57 @@ const HISTORY_PAGE: u32 = 50;
 const GRACE: Duration = Duration::from_secs(600);
 const _: () = assert!(GRACE.as_nanos() > EXECUTED_TIMESTAMP_TOLERANCE.as_nanos());
 
-pub async fn reserver(value: CommonOpts, run_interval_sec: Option<u64>) -> Result<()> {
+pub async fn reserver(
+    value: CommonOpts,
+    run_interval_sec: Option<u64>,
+    hot_exit_list: Option<ActionHashB64>,
+) -> Result<()> {
+    let mut hot_exit = hot_exit_list.map(HotExitList::named);
     match run_interval_sec {
-        None => run_once(&Ham::connect(value.ham_config()?).await?).await,
-        Some(interval) => run_daemon(value, Duration::from_secs(interval)).await,
+        None => {
+            let agent = Ham::connect(value.ham_config()?).await?;
+            run_once(&agent, &mut hot_exit, &mut None).await
+        }
+        Some(interval) => run_daemon(value, Duration::from_secs(interval), &mut hot_exit).await,
     }
 }
 
-async fn run_daemon(value: CommonOpts, interval: Duration) -> Result<()> {
+/// Swap outs this agent accepted, or may have accepted, that no run names yet.
+/// The first pass after a start or a reconnect finds them on the whole chain,
+/// and later passes keep them here.
+type Unlowered = BTreeSet<(Timestamp, ActionHashB64)>;
+
+/// The version `--hot-exit-list` names, read each pass until one read succeeds.
+struct HotExitList {
+    version: ActionHash,
+    list: Option<ApprovedList>,
+}
+
+impl HotExitList {
+    fn named(version: ActionHashB64) -> Self {
+        Self {
+            version: version.into(),
+            list: None,
+        }
+    }
+
+    async fn read(&mut self, agent: &impl Transactor) -> Result<&ApprovedList> {
+        let list = match self.list.take() {
+            Some(list) => list,
+            None => {
+                let blob: DataBlobExt = agent.call("get_data_blob", self.version.clone()).await?;
+                ApprovedList::read(&blob.data)?
+            }
+        };
+        Ok(self.list.insert(list))
+    }
+}
+
+async fn run_daemon(
+    value: CommonOpts,
+    interval: Duration,
+    hot_exit: &mut Option<HotExitList>,
+) -> Result<()> {
     let mut shutdown = install_shutdown_handler();
     let backoff = BackoffConfig::default();
     let ham_cfg = value.ham_config()?;
@@ -50,6 +96,7 @@ async fn run_daemon(value: CommonOpts, interval: Duration) -> Result<()> {
             Box::pin(async move { Ham::connect(cfg).await })
         };
 
+    let mut unlowered = None;
     let Some(mut agent) = connect_with_backoff(connect, &backoff, &mut shutdown).await else {
         println!("Shutdown received before initial connect; exiting.");
         return Ok(());
@@ -64,14 +111,17 @@ async fn run_daemon(value: CommonOpts, interval: Duration) -> Result<()> {
             break;
         }
         let pass = match agent.ping().await {
-            Ok(()) => run_once(&agent).await,
+            Ok(()) => run_once(&agent, hot_exit, &mut unlowered).await,
             Err(e) => Err(e),
         };
         if let Err(e) = pass {
             if is_connection_error(&e) {
                 warn!(event = "ham.disconnected", error = %e);
                 match connect_with_backoff(connect, &backoff, &mut shutdown).await {
-                    Some(reconnected) => agent = reconnected,
+                    Some(reconnected) => {
+                        agent = reconnected;
+                        unlowered = None;
+                    }
                     None => break,
                 }
             } else {
@@ -87,17 +137,23 @@ async fn run_daemon(value: CommonOpts, interval: Duration) -> Result<()> {
     Ok(())
 }
 
-async fn run_once(agent: &impl Transactor) -> Result<()> {
+async fn run_once(
+    agent: &impl Transactor,
+    hot_exit: &mut Option<HotExitList>,
+    unlowered: &mut Option<Unlowered>,
+) -> Result<()> {
     let me: AgentPubKey = agent.call("whoami", ()).await?;
     let global: GlobalDefinitionExt = agent.call("get_current_global_definition", ()).await?;
     let lanes = lanes_in_force(agent).await?;
-    let lane = reserved_lane(&me.into(), &global.lane_def, &lanes)
+    let lane = reserved_lane(&me.clone().into(), &global.lane_def, &lanes)
         .map_err(|why| anyhow!("Nothing to reserve: {why}"))?;
     let agreement: SmartAgreementExt = agent
         .call("get_smart_agreement", lane.adjustment.clone())
         .await?;
     let nothing = || format!("Nothing to reserve under the adjustment {}", agreement.id);
-    let units = reserve_units(&agreement).with_context(nothing)?;
+    let units = ReserveUnits::fixed_in(&agreement)
+        .map_err(anyhow::Error::msg)
+        .with_context(nothing)?;
     let window = reserve_window(&agreement).with_context(nothing)?;
 
     let actionable: Actionable = agent
@@ -106,9 +162,32 @@ async fn run_once(agent: &impl Transactor) -> Result<()> {
             ZomeFnInput::<Vec<Link>>::new(vec![], Some(false)),
         )
         .await?;
+    if let Some(unlowered) = unlowered {
+        // A swap out that still waits was never accepted.
+        let waiting: BTreeSet<&ActionHashB64> = actionable
+            .commitment_actionable
+            .iter()
+            .map(|commitment| &commitment.id)
+            .collect();
+        unlowered.retain(|(_, id)| !waiting.contains(id));
+    }
     let pending = pending(agent, actionable.commitment_actionable).await;
+    let swap_outs = match hot_exit {
+        None => SwapOuts::Off,
+        Some(named) => match named.read(agent).await {
+            Ok(list) => SwapOuts::Listed(list),
+            Err(e) => {
+                eprintln!(
+                    "Swap outs wait: the HOT exit list {} does not read: {e:#}",
+                    named.version
+                );
+                SwapOuts::Waiting
+            }
+        },
+    };
     let conductor = Conductor {
         agent,
+        reserver: me,
         global_definition: global.id.into(),
         lane,
     };
@@ -116,10 +195,21 @@ async fn run_once(agent: &impl Transactor) -> Result<()> {
         &conductor,
         &units,
         window,
+        &swap_outs,
+        unlowered,
         &oldest_first(pending),
         Timestamp::now(),
     )
     .await
+}
+
+/// How a pass answers a swap out.
+enum SwapOuts<'a> {
+    /// Rejected, as any commitment that is not a swap in.
+    Off,
+    /// Not at all: the list does not read.
+    Waiting,
+    Listed(&'a ApprovedList),
 }
 
 /// A commitment to answer, dated by its action as the agreement dates it.
@@ -177,14 +267,17 @@ async fn lanes_in_force(agent: &impl Transactor) -> Result<Vec<(ActionHash, Lane
 
 trait Calls {
     async fn history(&self, high_boundary: Option<u32>) -> Result<History>;
+    async fn author_chain(&self, commitment: &ActionHashB64) -> Result<Vec<Counted>>;
     async fn reserve(&self, commitment: &ActionHashB64) -> Result<()>;
     async fn accept(&self, commitment: &ActionHashB64) -> Result<()>;
     async fn reject(&self, commitment: &ActionHashB64, note: String) -> Result<()>;
     fn adjustment(&self) -> &ActionHash;
+    fn reserver(&self) -> &AgentPubKey;
 }
 
 struct Conductor<'a, T> {
     agent: &'a T,
+    reserver: AgentPubKey,
     global_definition: ActionHash,
     lane: ReservedLane,
 }
@@ -200,6 +293,10 @@ impl<T: Transactor> Calls for Conductor<'_, T> {
                 },
             )
             .await
+    }
+
+    async fn author_chain(&self, commitment: &ActionHashB64) -> Result<Vec<Counted>> {
+        author_chain::counted_below(self.agent, &commitment.clone().into()).await
     }
 
     async fn reserve(&self, commitment: &ActionHashB64) -> Result<()> {
@@ -251,26 +348,50 @@ impl<T: Transactor> Calls for Conductor<'_, T> {
     fn adjustment(&self) -> &ActionHash {
         &self.lane.adjustment
     }
+
+    fn reserver(&self) -> &AgentPubKey {
+        &self.reserver
+    }
 }
 
 fn reserving(commitment: &ActionHashB64) -> Value {
     json!({ "call_method": "reserve", "commitment": commitment.to_string() })
 }
 
-/// The commitments that runs of the adjustment on this agent's chain cite. A
-/// run is dated after the commitment it cites, so reading back to `since`
-/// finds them all.
-async fn reserved_since(calls: &impl Calls, since: Timestamp) -> Result<BTreeSet<ActionHashB64>> {
-    let mut reserved = BTreeSet::new();
+/// This agent's chain, read back past `since`, or to its start. A run is dated
+/// after the commitment it cites, so reading back past a commitment finds every
+/// run citing it.
+async fn chain_back_to(calls: &impl Calls, since: Option<Timestamp>) -> Result<Vec<Transaction>> {
+    let mut items = Vec::new();
     let mut high_boundary = None;
     loop {
         let page = calls.history(high_boundary).await?;
-        reserved.extend(cited_by_runs_of(calls.adjustment(), &page.items));
-        if page.end_of_chain || page.items.iter().any(|item| item.timestamp < since) {
-            return Ok(reserved);
+        let past = since.is_some_and(|since| page.items.iter().any(|item| item.timestamp < since));
+        items.extend(page.items);
+        if page.end_of_chain || past {
+            return Ok(items);
         }
         high_boundary = Some(page.low_boundary);
     }
+}
+
+fn accepted_swap_out(
+    units: &ReserveUnits,
+    item: &Transaction,
+) -> Option<(Timestamp, ActionHashB64)> {
+    let TransactionDetails::Accept { .. } = item.details else {
+        return None;
+    };
+    item.history
+        .iter()
+        .find_map(|answered| match answered.details {
+            TransactionDetails::Commitment { .. }
+                if units.swaps_out(&answered.amount).is_some() =>
+            {
+                Some((answered.timestamp, answered.id.clone()))
+            }
+            _ => None,
+        })
 }
 
 /// A run for the global lane cites no lane definition: the global definition
@@ -319,28 +440,10 @@ fn reserved_lane(
     }
 }
 
-fn fixed<'a>(agreement: &'a SmartAgreementExt, name: &str) -> Result<&'a Value> {
-    let rule = agreement
-        .input_rules
-        .0
-        .iter()
-        .find(|rule| rule.name == name)
-        .with_context(|| format!("it names no {name}"))?;
-    match &rule.instruction {
-        Instruction::Fixed(value) => Ok(value),
-        other => bail!("its {name} is not Fixed: {other:?}"),
-    }
-}
-
-fn reserve_units(agreement: &SmartAgreementExt) -> Result<ReserveUnits> {
-    serde_json::from_value(fixed(agreement, "reserve_units")?.clone())
-        .context("its reserve_units do not read")
-}
-
 /// Refused where the agreement refuses it, through the function the agreement
 /// reads it with.
 fn reserve_window(agreement: &SmartAgreementExt) -> Result<Duration> {
-    let value = fixed(agreement, "reserve_window_seconds")?;
+    let value = fixed_value(agreement, "reserve_window_seconds").map_err(anyhow::Error::msg)?;
     let seconds = value
         .as_str()
         .with_context(|| format!("its reserve_window_seconds is not a string: {value}"))?;
@@ -358,29 +461,51 @@ fn oldest_first(mut commitments: Vec<Pending>) -> Vec<Pending> {
     commitments
 }
 
+/// The agreement and the commitment of each run on this agent's chain that
+/// cites one.
+fn runs_citing(items: &[Transaction]) -> impl Iterator<Item = (ActionHash, ActionHashB64)> + '_ {
+    items.iter().filter_map(|item| match &item.details {
+        TransactionDetails::RAVE {
+            smart_agreement,
+            required_inputs,
+            ..
+        } => required_inputs
+            .recorded_action_hash("commitment")
+            .map(|cited| (smart_agreement.clone().into(), cited.into())),
+        _ => None,
+    })
+}
+
 fn cited_by_runs_of(adjustment: &ActionHash, items: &[Transaction]) -> Vec<ActionHashB64> {
-    items
-        .iter()
-        .filter_map(|item| match &item.details {
-            TransactionDetails::RAVE {
-                smart_agreement,
-                required_inputs,
-                ..
-            } if ActionHash::from(smart_agreement.clone()) == *adjustment => required_inputs
-                .recorded_action_hash("commitment")
-                .map(Into::into),
-            _ => None,
-        })
+    runs_citing(items)
+        .filter(|(agreement, _)| agreement == adjustment)
+        .map(|(_, cited)| cited)
         .collect()
 }
 
+enum Swap {
+    In,
+    Out(ZFuel),
+}
+
+impl Swap {
+    fn of(units: &ReserveUnits, amount: &UnitMap) -> Option<Self> {
+        if units.accepts(amount) {
+            return Some(Self::In);
+        }
+        units.swaps_out(amount).map(Self::Out)
+    }
+}
+
 #[derive(Debug, PartialEq)]
-enum Step {
+enum Step<'a> {
     Reject(String),
     Wait,
     Hold,
     Accept,
     ReserveThenAccept,
+    ListUnread,
+    SwapOut { paid: ZFuel, list: &'a ApprovedList },
 }
 
 struct Window {
@@ -414,26 +539,42 @@ impl Window {
     }
 }
 
-fn step(
+fn step<'a>(
     commitment: &Pending,
     units: &ReserveUnits,
+    swap_outs: &SwapOuts<'a>,
     reserved: &BTreeSet<ActionHashB64>,
     now: Timestamp,
     window: &Window,
-) -> Step {
-    if !units.accepts(&commitment.amount) {
-        return Step::Reject(format!(
-            "The HOT reserver takes only a commitment paying an amount of unit {} for the same amount of unit {}",
-            units.debit_unit_index, units.credit_unit_index
-        ));
-    }
-    // Rejecting a reserved commitment would leave the credit its run raised.
+) -> Step<'a> {
+    // Rejecting a commitment a run names would leave that run's change to the
+    // total in place.
     if reserved.contains(&commitment.id) {
         return Step::Accept;
     }
-    // The agreement refuses a commitment not dated before its run.
+    let swap_out = match (Swap::of(units, &commitment.amount), swap_outs) {
+        (Some(Swap::In), _) => None,
+        (Some(Swap::Out(paid)), SwapOuts::Listed(list)) => Some(Step::SwapOut { paid, list }),
+        (Some(Swap::Out(_)), SwapOuts::Waiting) => return Step::ListUnread,
+        _ => {
+            let (debit, credit) = (&units.debit_unit_index, &units.credit_unit_index);
+            let either_way = match swap_outs {
+                SwapOuts::Off => String::new(),
+                _ => format!(", or an amount of unit {credit} for the same amount of unit {debit}"),
+            };
+            return Step::Reject(format!(
+                "The HOT reserver takes only a commitment paying an amount of unit {debit} for the same amount of unit {credit}{either_way}"
+            ));
+        }
+    };
+    // A run must be dated after the commitment it cites: `reserve` refuses a
+    // swap in that is not, and a pass reads its chain back only past the
+    // commitment.
     if commitment.committed_at >= now {
         return Step::Wait;
+    }
+    if let Some(swap_out) = swap_out {
+        return swap_out;
     }
     if commitment.committed_at <= window.rejects_from {
         return Step::Reject(format!(
@@ -454,21 +595,21 @@ async fn work_through(
     calls: &impl Calls,
     units: &ReserveUnits,
     window: Duration,
+    swap_outs: &SwapOuts<'_>,
+    unlowered: &mut Option<Unlowered>,
     commitments: &[Pending],
     now: Timestamp,
 ) -> Result<()> {
     let window = Window::at(now, window)?;
-    let reserved = match commitments
-        .iter()
-        .find(|commitment| units.accepts(&commitment.amount) && commitment.committed_at < now)
-    {
-        Some(oldest) => reserved_since(calls, oldest.committed_at).await?,
-        None => BTreeSet::new(),
-    };
+    let (reserved, unlowered) = read_chain(calls, units, unlowered, commitments, now).await?;
+    lower(calls, unlowered).await;
     for commitment in commitments {
         let id = &commitment.id;
-        let done = match step(commitment, units, &reserved, now, &window) {
-            Step::Reject(note) => calls.reject(id, note).await.map(|()| "rejected"),
+        let done = match step(commitment, units, swap_outs, &reserved, now, &window) {
+            Step::Reject(note) => calls
+                .reject(id, note)
+                .await
+                .map(|()| "rejected".to_string()),
             Step::Wait => {
                 println!("Commitment {id} is dated at or after now; it waits for a later pass");
                 continue;
@@ -477,11 +618,18 @@ async fn work_through(
                 println!("Commitment {id} is past the window; it is rejected once its grace ends");
                 continue;
             }
-            Step::Accept => calls.accept(id).await.map(|()| "accepted"),
+            Step::ListUnread => continue,
+            Step::Accept => calls.accept(id).await.map(|()| "accepted".to_string()),
             Step::ReserveThenAccept => match calls.reserve(id).await {
-                Ok(()) => calls.accept(id).await.map(|()| "reserved and accepted"),
+                Ok(()) => calls
+                    .accept(id)
+                    .await
+                    .map(|()| "reserved and accepted".to_string()),
                 Err(e) => Err(e.context("reserving")),
             },
+            Step::SwapOut { paid, list } => {
+                swap_out(calls, units, list, commitment, paid, unlowered).await
+            }
         };
         match done {
             Ok(done) => println!("Commitment {id} {done}"),
@@ -491,8 +639,108 @@ async fn work_through(
     Ok(())
 }
 
+/// Answers the commitments runs of the adjustment name, and `unlowered`, built
+/// from a whole chain read on the first pass, less the swap outs a run names.
+async fn read_chain<'u>(
+    calls: &impl Calls,
+    units: &ReserveUnits,
+    unlowered: &'u mut Option<Unlowered>,
+    commitments: &[Pending],
+    now: Timestamp,
+) -> Result<(BTreeSet<ActionHashB64>, &'u mut Unlowered)> {
+    let chain = match unlowered {
+        None => chain_back_to(calls, None).await?,
+        Some(unlowered) => {
+            let oldest = commitments
+                .iter()
+                .filter(|commitment| {
+                    Swap::of(units, &commitment.amount).is_some() && commitment.committed_at < now
+                })
+                .map(|commitment| commitment.committed_at)
+                .chain(unlowered.first().map(|(at, _)| *at))
+                .min();
+            match oldest {
+                Some(since) => chain_back_to(calls, Some(since)).await?,
+                None => Vec::new(),
+            }
+        }
+    };
+    let reserved = cited_by_runs_of(calls.adjustment(), &chain)
+        .into_iter()
+        .collect();
+    let unlowered = unlowered.get_or_insert_with(|| {
+        chain
+            .iter()
+            .filter_map(|item| accepted_swap_out(units, item))
+            .collect()
+    });
+    // A run of an earlier adjustment counts: the total a later one opens at
+    // already holds its change.
+    let cited: BTreeSet<ActionHashB64> = runs_citing(&chain).map(|(_, cited)| cited).collect();
+    unlowered.retain(|(_, id)| !cited.contains(id));
+    Ok((reserved, unlowered))
+}
+
+async fn lower(calls: &impl Calls, unlowered: &mut Unlowered) {
+    for (at, id) in unlowered.clone() {
+        match calls.reserve(&id).await {
+            Ok(()) => {
+                unlowered.remove(&(at, id.clone()));
+                println!("Commitment {id} reserved");
+            }
+            Err(e) => eprintln!("Commitment {id} left for the next pass: reserving: {e:#}"),
+        }
+    }
+}
+
+async fn swap_out(
+    calls: &impl Calls,
+    units: &ReserveUnits,
+    list: &ApprovedList,
+    commitment: &Pending,
+    paid: ZFuel,
+    unlowered: &mut Unlowered,
+) -> Result<String> {
+    let id = &commitment.id;
+    let chain = calls
+        .author_chain(id)
+        .await
+        .context("reading its author's chain")?;
+    let allowed = allowance(units, calls.reserver(), list, &chain)
+        .map_err(|e| anyhow!("counting its author's allowance: {e:?}"))?;
+    if paid > allowed.swappable {
+        calls
+            .reject(
+                id,
+                "This swap is more than the HF you can swap now.".to_string(),
+            )
+            .await
+            .context("rejecting it over the allowance")?;
+        return Ok(format!(
+            "rejected: it pays {paid} HF and its author can swap {} (collected {}, swapped {})",
+            allowed.swappable, allowed.collected, allowed.swapped
+        ));
+    }
+    if let Err(e) = calls.accept(id).await {
+        // An accept that answers with an error can still land: once its
+        // commitment no longer waits, a pass lowers for it.
+        unlowered.insert((commitment.committed_at, id.clone()));
+        return Err(e.context("accepting"));
+    }
+    match calls.reserve(id).await {
+        Ok(()) => Ok("accepted and reserved".to_string()),
+        Err(e) => {
+            unlowered.insert((commitment.committed_at, id.clone()));
+            Ok(format!(
+                "accepted; its reserve is left for the next pass: {e:#}"
+            ))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::author_chain::tests::Reads;
     use super::*;
     use holochain_types::prelude::{
         Action, ActionData, ActionHeader, AppEntryDef, CreateData, Entry, EntryHash, EntryType,
@@ -500,7 +748,7 @@ mod tests {
     };
     use rave_engine::types::entries::{
         AddressBook, CommonRAVEAgreements, CommonSpecialAgents, DataFetchInstruction, InputRules,
-        LaneBasicPropertiesExt, LaneDefinitionExt, UnitIssuerMap,
+        Instruction, LaneBasicPropertiesExt, LaneDefinitionExt, UnitIssuerMap,
     };
     use rave_engine::types::{
         AgreementRequiredAction, ExecutorRules, Ledger, Payload, PermissionSpace, RAVEInput,
@@ -512,15 +760,15 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::HashMap;
 
-    fn agent(seed: u8) -> AgentPubKeyB64 {
+    pub(super) fn agent(seed: u8) -> AgentPubKeyB64 {
         AgentPubKey::from_raw_32(vec![seed; 32]).into()
     }
 
-    fn hash(seed: u8) -> ActionHash {
+    pub(super) fn hash(seed: u8) -> ActionHash {
         ActionHash::from_raw_32(vec![seed; 32])
     }
 
-    fn at(micros: i64) -> Timestamp {
+    pub(super) fn at(micros: i64) -> Timestamp {
         Timestamp::from_micros(micros)
     }
 
@@ -636,11 +884,10 @@ mod tests {
     fn the_units_and_the_window_are_the_adjustments_fixed_inputs() {
         let fixing = |units| agreement_fixing(vec![("reserve_units", Instruction::Fixed(units))]);
         assert_eq!(
-            reserve_units(&fixing(
+            ReserveUnits::fixed_in(&fixing(
                 json!({ "debit_unit_index": "1", "credit_unit_index": "0" })
-            ))
-            .unwrap(),
-            hot_for_hf()
+            )),
+            Ok(hot_for_hf())
         );
         for (agreement, refusal) in [
             (fixing(json!("1")), "do not read"),
@@ -650,7 +897,7 @@ mod tests {
             ),
             (agreement_fixing(vec![]), "names no reserve_units"),
         ] {
-            let refused = format!("{:#}", reserve_units(&agreement).unwrap_err());
+            let refused = ReserveUnits::fixed_in(&agreement).unwrap_err();
             assert!(refused.contains(refusal), "{refused}");
         }
 
@@ -813,21 +1060,32 @@ mod tests {
 
     struct Recorded {
         adjustment: ActionHash,
+        reserver: AgentPubKey,
         calls: RefCell<Vec<String>>,
+        notes: RefCell<Vec<String>>,
         failing: Vec<&'static str>,
         pages: Vec<History>,
         asked: RefCell<Vec<Option<u32>>>,
+        author_chains: HashMap<ActionHashB64, Vec<Counted>>,
     }
 
     impl Recorded {
         fn on(pages: Vec<History>) -> Self {
             Self {
                 adjustment: hash(40),
+                reserver: reserver(),
                 calls: RefCell::default(),
+                notes: RefCell::default(),
                 failing: vec![],
                 pages,
                 asked: RefCell::default(),
+                author_chains: HashMap::new(),
             }
+        }
+
+        fn authoring(mut self, commitment: u8, chain: Vec<Counted>) -> Self {
+            self.author_chains.insert(hash(commitment).into(), chain);
+            self
         }
 
         fn failing(mut self, calls: &[&'static str]) -> Self {
@@ -858,17 +1116,27 @@ mod tests {
                 served.end_of_chain,
             ))
         }
+        async fn author_chain(&self, commitment: &ActionHashB64) -> Result<Vec<Counted>> {
+            self.author_chains
+                .get(commitment)
+                .cloned()
+                .context("no chain")
+        }
         async fn reserve(&self, commitment: &ActionHashB64) -> Result<()> {
             self.made("reserve", commitment)
         }
         async fn accept(&self, commitment: &ActionHashB64) -> Result<()> {
             self.made("accept", commitment)
         }
-        async fn reject(&self, commitment: &ActionHashB64, _note: String) -> Result<()> {
+        async fn reject(&self, commitment: &ActionHashB64, note: String) -> Result<()> {
+            self.notes.borrow_mut().push(note);
             self.made("reject", commitment)
         }
         fn adjustment(&self) -> &ActionHash {
             &self.adjustment
+        }
+        fn reserver(&self) -> &AgentPubKey {
+            &self.reserver
         }
     }
 
@@ -888,10 +1156,21 @@ mod tests {
         calls: &Recorded,
         commitments: Vec<Pending>,
     ) -> Vec<String> {
+        worked_on(&SwapOuts::Off, window, calls, commitments).await
+    }
+
+    async fn worked_on(
+        swap_outs: &SwapOuts<'_>,
+        window: Duration,
+        calls: &Recorded,
+        commitments: Vec<Pending>,
+    ) -> Vec<String> {
         work_through(
             calls,
             &hot_for_hf(),
             window,
+            swap_outs,
+            &mut Some(Unlowered::default()),
             &oldest_first(commitments),
             at(100),
         )
@@ -972,11 +1251,17 @@ mod tests {
 
         let unread = Recorded::on(vec![]).failing(&["history"]);
         let past_it = oldest_first(vec![swap(1, past_grace), swap(2, past_grace - 100)]);
-        assert!(
-            work_through(&unread, &hot_for_hf(), window, &past_it, at(100))
-                .await
-                .is_err()
-        );
+        assert!(work_through(
+            &unread,
+            &hot_for_hf(),
+            window,
+            &SwapOuts::Off,
+            &mut Some(Unlowered::default()),
+            &past_it,
+            at(100)
+        )
+        .await
+        .is_err());
         assert!(unread.calls.take().is_empty());
     }
 
@@ -996,12 +1281,257 @@ mod tests {
 
     #[tokio::test]
     async fn a_commitment_that_is_not_the_reserve_swap_is_rejected_and_nothing_else() {
+        let swap_in_only = "The HOT reserver takes only a commitment paying an amount of unit 1 for the same amount of unit 0";
         let calls = Recorded::on(vec![]);
+        let unequal = || vec![commitment(1, 10, vec![(1, "-5"), (0, "6")])];
+        assert_eq!(worked(&calls, unequal()).await, called(1, &["reject"]));
+        assert!(calls.asked.take().is_empty());
+        assert_eq!(calls.notes.take(), vec![swap_in_only]);
+        let swapped_out = Recorded::on(chain(&[]));
         assert_eq!(
-            worked(&calls, vec![commitment(1, 10, vec![(1, "-5"), (0, "6")])]).await,
+            worked(&swapped_out, vec![swapping_out(1, 10, "5")]).await,
             called(1, &["reject"])
         );
-        assert!(calls.asked.take().is_empty());
+        assert_eq!(swapped_out.notes.take(), vec![swap_in_only]);
+
+        worked_on(
+            &SwapOuts::Listed(&ApprovedList::default()),
+            THREE_HOURS,
+            &calls,
+            unequal(),
+        )
+        .await;
+        assert_eq!(
+            calls.notes.take(),
+            vec![format!(
+                "{swap_in_only}, or an amount of unit 0 for the same amount of unit 1"
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_commitment_a_run_names_is_accepted_with_or_without_a_list() {
+        let list = ApprovedList::default();
+        for swap_outs in [SwapOuts::Off, SwapOuts::Waiting, SwapOuts::Listed(&list)] {
+            let calls = Recorded::on(chain(&[1]));
+            assert_eq!(
+                worked_on(
+                    &swap_outs,
+                    THREE_HOURS,
+                    &calls,
+                    vec![swapping_out(1, 10, "5")]
+                )
+                .await,
+                called(1, &["accept"])
+            );
+        }
+    }
+
+    pub(super) fn reserver() -> AgentPubKey {
+        agent(ME).into()
+    }
+
+    fn swapping_out(seed: u8, micros: i64, hf: &str) -> Pending {
+        let paid = format!("-{hf}");
+        commitment(seed, micros, vec![(0, paid.as_str()), (1, hf)])
+    }
+
+    /// An author's chain whose runs of the listed agreement paid it `collected`.
+    fn collecting(collected: &str) -> Vec<Counted> {
+        vec![Counted::RunReceipt {
+            agreement: hash(50),
+            amount: UnitMap::from(vec![(0, collected)]),
+        }]
+    }
+
+    fn listing_50() -> ApprovedList {
+        ApprovedList {
+            agreements: vec![hash(50).into()],
+        }
+    }
+
+    #[tokio::test]
+    async fn a_swap_out_its_author_can_afford_is_accepted_then_reserved_and_one_more_is_rejected() {
+        let list = listing_50();
+        let mut paid_before = collecting("5");
+        paid_before.push(Counted::Commitment {
+            id: hash(1),
+            counterparty: reserver(),
+            amount: UnitMap::from(vec![(0, "-3"), (1, "3")]),
+        });
+        let calls = Recorded::on(chain(&[]))
+            .authoring(1, collecting("5"))
+            .authoring(2, paid_before);
+        assert_eq!(
+            worked_on(
+                &SwapOuts::Listed(&list),
+                THREE_HOURS,
+                &calls,
+                vec![swapping_out(1, 10, "3"), swapping_out(2, 20, "2.000001")]
+            )
+            .await,
+            [called(1, &["accept", "reserve"]), called(2, &["reject"])].concat()
+        );
+        assert_eq!(
+            calls.notes.take(),
+            vec!["This swap is more than the HF you can swap now."]
+        );
+
+        let pending = swapping_out(2, 20, "2.000001");
+        assert_eq!(
+            swap_out_answer(&calls, &list, &pending, &mut Unlowered::default()).await,
+            "rejected: it pays 2.000001 HF and its author can swap 2 (collected 5, swapped 3)"
+        );
+    }
+
+    async fn swap_out_answer(
+        calls: &Recorded,
+        list: &ApprovedList,
+        commitment: &Pending,
+        unlowered: &mut Unlowered,
+    ) -> String {
+        let paid = hot_for_hf().swaps_out(&commitment.amount).unwrap();
+        swap_out(calls, &hot_for_hf(), list, commitment, paid, unlowered)
+            .await
+            .unwrap_or_else(|e| format!("left: {e:#}"))
+    }
+
+    #[tokio::test]
+    async fn a_swap_out_waits_while_its_list_or_its_authors_chain_does_not_read_or_it_is_not_due() {
+        let calls = Recorded::on(chain(&[]));
+        assert!(worked_on(
+            &SwapOuts::Waiting,
+            THREE_HOURS,
+            &calls,
+            vec![swapping_out(1, 10, "1")]
+        )
+        .await
+        .is_empty());
+
+        let list = listing_50();
+        let calls = Recorded::on(chain(&[]));
+        assert!(worked_on(
+            &SwapOuts::Listed(&list),
+            THREE_HOURS,
+            &calls,
+            vec![swapping_out(1, 10, "1"), swapping_out(2, 100, "1")]
+        )
+        .await
+        .is_empty());
+        assert_eq!(
+            swap_out_answer(
+                &calls,
+                &list,
+                &swapping_out(1, 10, "1"),
+                &mut Unlowered::default()
+            )
+            .await,
+            "left: reading its author's chain: no chain"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_swap_out_whose_accept_or_reserve_fails_is_lowered_each_pass_until_a_run_names_it() {
+        let list = listing_50();
+        let failing = |calls: &[&'static str]| {
+            Recorded::on(chain(&[]))
+                .authoring(1, collecting("1"))
+                .failing(calls)
+        };
+        let mut unlowered = Unlowered::default();
+        let (first, second) = (swapping_out(1, 10, "1"), swapping_out(2, 20, "1"));
+        assert_eq!(
+            swap_out_answer(&failing(&["accept"]), &list, &first, &mut unlowered).await,
+            "left: accepting: accept failed"
+        );
+        let reserve_failing = failing(&["reserve"]).authoring(2, collecting("1"));
+        assert_eq!(
+            swap_out_answer(&reserve_failing, &list, &second, &mut unlowered).await,
+            "accepted; its reserve is left for the next pass: reserve failed"
+        );
+        assert_eq!(
+            reserve_failing.calls.take(),
+            called(2, &["accept", "reserve"])
+        );
+
+        let pass = |calls: Recorded, unlowered: Unlowered| async move {
+            let mut kept = Some(unlowered);
+            work_through(
+                &calls,
+                &hot_for_hf(),
+                THREE_HOURS,
+                &SwapOuts::Off,
+                &mut kept,
+                &[],
+                at(100),
+            )
+            .await
+            .expect("the chain reads");
+            (calls.calls.take(), kept.unwrap())
+        };
+        let (calls, unlowered) =
+            pass(Recorded::on(chain(&[])).failing(&["reserve"]), unlowered).await;
+        assert_eq!(
+            calls,
+            [called(1, &["reserve"]), called(2, &["reserve"])].concat()
+        );
+        let (calls, unlowered) = pass(Recorded::on(chain(&[2])), unlowered).await;
+        assert_eq!(calls, called(1, &["reserve"]));
+        assert_eq!(unlowered, Unlowered::default());
+    }
+
+    fn accepting(commitment: &Pending, micros: i64) -> Transaction {
+        Transaction {
+            details: TransactionDetails::Accept {
+                payload: Payload::None,
+                ledger: Ledger::empty(),
+                global_definition: hash(42).into(),
+                lane_definitions: vec![],
+            },
+            history: vec![Transaction {
+                id: commitment.id.clone(),
+                amount: commitment.amount.clone(),
+                timestamp: commitment.committed_at,
+                ..committed(0)
+            }],
+            ..run_of(hash(40), None, micros)
+        }
+    }
+
+    #[tokio::test]
+    async fn the_first_pass_reads_the_whole_chain_and_lowers_each_accepted_swap_out_no_run_names() {
+        let (unlowered, lowered, swapped_in) = (
+            swapping_out(1, 10, "1"),
+            swapping_out(2, 20, "1"),
+            swap(3, 30),
+        );
+        let calls = Recorded::on(vec![
+            page(
+                vec![
+                    run_of(hash(39), Some(lowered.id.clone()), 60),
+                    accepting(&lowered, 50),
+                    accepting(&swapped_in, 40),
+                ],
+                30,
+                false,
+            ),
+            page(vec![accepting(&unlowered, 15)], 0, true),
+        ]);
+        let mut kept = None;
+        work_through(
+            &calls,
+            &hot_for_hf(),
+            THREE_HOURS,
+            &SwapOuts::Off,
+            &mut kept,
+            &[],
+            at(100),
+        )
+        .await
+        .expect("the chain reads");
+        assert_eq!(calls.asked.take(), vec![None, Some(30)]);
+        assert_eq!(calls.calls.take(), called(1, &["reserve"]));
+        assert_eq!(kept, Some(Unlowered::default()));
     }
 
     #[tokio::test]
@@ -1105,16 +1635,25 @@ mod tests {
     }
 
     fn created(timestamp: Timestamp, entry: RecordEntry) -> Record {
+        created_after(Some(hash(98)), 0, timestamp, entry)
+    }
+
+    pub(super) fn created_after(
+        prev_action: Option<ActionHash>,
+        entry_index: u8,
+        timestamp: Timestamp,
+        entry: RecordEntry,
+    ) -> Record {
         let action = Action {
             header: ActionHeader {
                 author: agent(1).into(),
                 timestamp,
                 action_seq: 1,
-                prev_action: Some(hash(98)),
+                prev_action,
             },
             data: ActionData::Create(CreateData {
                 entry_type: EntryType::App(AppEntryDef {
-                    entry_index: 0.into(),
+                    entry_index: entry_index.into(),
                     zome_index: 0.into(),
                     visibility: EntryVisibility::Public,
                 }),
@@ -1147,7 +1686,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pass_answers_on_the_lane_in_force_naming_it_what_its_records_date_before_now() {
+    async fn a_pass_answers_on_the_lane_in_force_naming_it_what_its_records_date_before_now_and_lowers_none_still_waiting(
+    ) {
         let named = lane(Some(ME), Some(41));
         let lapsed = lane(Some(ME), Some(43));
         let now = Timestamp::now().as_micros();
@@ -1198,7 +1738,11 @@ mod tests {
             answered: RefCell::default(),
         };
 
-        run_once(&served).await.expect("the pass runs");
+        let mut unlowered = Some(Unlowered::from([(at(5), hash(1).into())]));
+        run_once(&served, &mut None, &mut unlowered)
+            .await
+            .expect("the pass runs");
+        assert_eq!(unlowered, Some(Unlowered::default()));
 
         let reserved: Vec<_> = served
             .runs
@@ -1230,5 +1774,18 @@ mod tests {
                 ("accept", hash(1).into())
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn the_named_list_is_read_until_it_reads_then_kept() {
+        let reads = Reads {
+            list: listing_50(),
+            ..Reads::default()
+        };
+        let mut named = HotExitList::named(hash(70).into());
+        assert!(named.read(&reads).await.is_err());
+        assert_eq!(named.read(&reads).await.unwrap(), &listing_50());
+        assert_eq!(named.read(&reads).await.unwrap(), &listing_50());
+        assert_eq!(reads.asked.take().len(), 2);
     }
 }
