@@ -1,4 +1,3 @@
-import { AppClient } from "@holochain/client";
 import type { SlInput } from "@shoelace-style/shoelace";
 import { AsyncResult } from "@tnesh-stack/signals";
 import { css, html } from "lit";
@@ -43,13 +42,12 @@ export type SwapDirection = "in" | "out";
 
 @customElement("hot-reserve-swap")
 export class HotReserveSwap extends LiveLitElement {
-  @property({ type: Object }) client!: AppClient;
   @property({ type: Boolean }) isOpen: boolean = false;
   @property({ attribute: false }) swap: ReserveSwap | null = null;
   @property() direction: SwapDirection = "in";
   @property({ attribute: false }) exit: HotExit | null = null;
 
-  private transactionService: TransactionService;
+  private transactionService = new TransactionService();
 
   @state() private isSubmitting: boolean = false;
   @state() private toastMessage: [string, string] | null = null;
@@ -62,11 +60,6 @@ export class HotReserveSwap extends LiveLitElement {
     isActive: () => this.isOpen && !this.swapSuccess && !this.showWarning,
     onSubmit: e => this.handleSubmit(e),
   });
-
-  constructor() {
-    super();
-    this.transactionService = new TransactionService();
-  }
 
   private get globalUnitsResult(): AsyncResult<UnitDetail[] | unknown> | undefined {
     return this._isConnected ? connectionService.unytStore?.globalUnits.get() : undefined;
@@ -192,9 +185,6 @@ export class HotReserveSwap extends LiveLitElement {
   }
 
   override willUpdate(changedProperties: Map<string, any>) {
-    if (changedProperties.has("client")) {
-      this.transactionService = new TransactionService();
-    }
     if (changedProperties.has("isOpen") && this.isOpen) {
       this.resetForm();
     }
@@ -221,12 +211,8 @@ export class HotReserveSwap extends LiveLitElement {
     if (migrationModeService.guardAction()) return;
     if (guardMigrationPaused("swap")) return;
     if (this.isSubmitting || this.swapSuccess) return;
+    if (!this.validateForm()) return;
     this.isSubmitting = true;
-
-    if (!this.validateForm()) {
-      this.isSubmitting = false;
-      return;
-    }
 
     try {
       const { reserver } = this.swap!;
@@ -247,7 +233,6 @@ export class HotReserveSwap extends LiveLitElement {
         "watch swap commitment"
       );
       this.swapSuccess = true;
-      this.isSubmitting = false;
       this.dispatchEvent(
         new CustomEvent("transaction-created", {
           bubbles: true,
@@ -288,7 +273,6 @@ export class HotReserveSwap extends LiveLitElement {
   private _handleDebitInput(e: CustomEvent) {
     const input = e.target as HTMLInputElement;
     let value = input.value;
-    if (value.startsWith("-")) return;
     const precision = this.unitPrecision(this.debitUnit);
     const dot = value.indexOf(".");
     if (dot !== -1 && value.length - dot - 1 > precision) {

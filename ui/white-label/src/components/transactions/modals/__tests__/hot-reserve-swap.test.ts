@@ -48,6 +48,7 @@ const agentKey = (fill: number) =>
 const RESERVER = agentKey(9);
 const NEXT_RESERVER = agentKey(8);
 const HOT_FOR_HF = { debit_unit_index: "1", credit_unit_index: "0" };
+const RESERVE_EMPTY = "The HOT Reserve holds no HOT to swap";
 
 stubCanvasContext();
 
@@ -269,15 +270,17 @@ describe("hot-reserve-swap from HF to HOT", () => {
       "Amount exceeds available HF balance",
     ],
     [
-      "an empty reserve",
-      { allowance: "25", reserve: "0" },
-      "10",
-      "The HOT Reserve holds no HOT to swap",
-      "The HOT Reserve holds no HOT to swap",
+      "a negative amount",
+      { allowance: "25", reserve: "500" },
+      "-10",
+      "Allowed: 25 HF",
+      "Enter an amount to swap",
     ],
   ])("disables Swap and sends nothing for %s", async (_, exit, amount, message, refusal) => {
     const el = await openOut(exit);
-    el._debitAmount = amount;
+    const input = amountInput(el);
+    input.value = amount;
+    input.dispatchEvent(new CustomEvent("sl-input"));
     await settle(el);
 
     expect(shown(el)).toContain(message);
@@ -288,12 +291,18 @@ describe("hot-reserve-swap from HF to HOT", () => {
     expect(el.toastMessage[0]).toBe(refusal);
   });
 
-  it("is not activated without an allowance to offer", async () => {
-    const el = await openOut(null);
+  it.each([
+    ["no allowance to offer", null, "Swap is not currently activated", "Swap not activated"],
+    ["an empty reserve", { allowance: "25", reserve: "0" }, RESERVE_EMPTY, RESERVE_EMPTY],
+  ])("offers no form, and sends nothing, with %s", async (_, exit, message, refusal) => {
+    const el = await openOut(exit);
 
-    expect(byTestid(el, "unyt-swap-unavailable").textContent).toBe(
-      "Swap is not currently activated"
-    );
+    expect(byTestid(el, "unyt-swap-unavailable").textContent).toBe(message);
+    expect(byTestid(el, "unyt-swap-submit").hasAttribute("disabled")).toBe(true);
+
+    await el.handleSubmit(new Event("submit"));
+    expect(createCommitmentMock).not.toHaveBeenCalled();
+    expect(el.toastMessage[0]).toBe(refusal);
   });
 
   it("pays the reserver HF for the same HOT, watched as an HF to HOT swap", async () => {

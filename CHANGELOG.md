@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- UI: **Swap HOT to HF fills in and checks against your exact HOT balance.**
+- UI: **Swap HOT to HF fills in your exact HOT balance and sends only the amount its field shows.**
 
 ### Added
 

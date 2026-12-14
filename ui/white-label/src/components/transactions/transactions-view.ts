@@ -2199,7 +2199,6 @@ export class TransactionsView extends LiveLitElement implements LinkHost {
       >
       </rideshare-modal>
       <hot-reserve-swap
-        .client=${this.client as any}
         .swap=${this._reserveSwap.swap}
         .direction=${this._swapDirection}
         .exit=${this._reserveSwap.exit}
