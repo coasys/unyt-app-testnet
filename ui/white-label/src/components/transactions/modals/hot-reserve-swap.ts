@@ -52,12 +52,12 @@ export class HotReserveSwap extends LiveLitElement {
   @state() private isSubmitting: boolean = false;
   @state() private toastMessage: [string, string] | null = null;
   @state() private _isConnected: boolean = false;
-  @state() private swapSuccess: boolean = false;
+  @state() private sent: SwapDirection | null = null;
   @state() private _debitAmount: string = "";
   @state() private _warningAccepted: boolean = false;
 
   private _keyboard = new KeyboardSubmitController(this, {
-    isActive: () => this.isOpen && !this.swapSuccess && !this.showWarning,
+    isActive: () => this.isOpen && !this.sent && !this.showWarning,
     onSubmit: e => this.handleSubmit(e),
   });
 
@@ -84,7 +84,7 @@ export class HotReserveSwap extends LiveLitElement {
     const units = this.swap?.units;
     if (!units) return undefined;
     const { debit_unit_index: debit, credit_unit_index: credit } = units;
-    return this.direction === "out" ? [credit, debit] : [debit, credit];
+    return (this.sent ?? this.direction) === "out" ? [credit, debit] : [debit, credit];
   }
 
   private get debitUnit(): UnitDetail | undefined {
@@ -167,7 +167,7 @@ export class HotReserveSwap extends LiveLitElement {
   private get showWarning(): boolean {
     return (
       this.direction !== "out" &&
-      !this.swapSuccess &&
+      !this.sent &&
       !this.swapUnavailable &&
       this.hasBalance &&
       !this._warningAccepted
@@ -192,8 +192,7 @@ export class HotReserveSwap extends LiveLitElement {
 
   private resetForm() {
     this.toastMessage = null;
-    this.isSubmitting = false;
-    this.swapSuccess = false;
+    this.sent = null;
     const cap = this.cap;
     const spendable = this.spendable;
     this._debitAmount = cap !== null && compareDecimals(cap, spendable) < 0 ? cap : spendable;
@@ -210,7 +209,7 @@ export class HotReserveSwap extends LiveLitElement {
     e.preventDefault();
     if (migrationModeService.guardAction()) return;
     if (guardMigrationPaused("swap")) return;
-    if (this.isSubmitting || this.swapSuccess) return;
+    if (this.isSubmitting || this.sent) return;
     if (!this.validateForm()) return;
     this.isSubmitting = true;
 
@@ -218,6 +217,7 @@ export class HotReserveSwap extends LiveLitElement {
       const { reserver } = this.swap!;
       const [debit, credit] = this.indexes!;
       const swapAmount = this._debitAmount;
+      const direction = this.direction;
       const amountObject: Record<string, string> = {
         [debit]: `-${swapAmount}`,
         [credit]: swapAmount,
@@ -228,11 +228,11 @@ export class HotReserveSwap extends LiveLitElement {
       fireAndForget(
         watchedTransactionsDB.watchItem(
           res.id,
-          this.direction === "out" ? "HF to HOT Swap" : "HOT to HF Swap"
+          direction === "out" ? "HF to HOT Swap" : "HOT to HF Swap"
         ),
         "watch swap commitment"
       );
-      this.swapSuccess = true;
+      this.sent = direction;
       this.dispatchEvent(
         new CustomEvent("transaction-created", {
           bubbles: true,
@@ -557,13 +557,13 @@ export class HotReserveSwap extends LiveLitElement {
               }}
             ></error-message>`
           : ""}
-        ${this.swapSuccess
+        ${this.sent
           ? html`
               <div class="success-message" data-testid="unyt-swap-sent">
                 <sl-icon library="material" name="check_circle"></sl-icon>
                 <h2>Swap Initiated</h2>
                 <p>
-                  ${this.direction === "out"
+                  ${this.sent === "out"
                     ? "Your HF has been deducted from your balance and is undergoing a secure swap into HOT. Your HOT should appear in a few minutes."
                     : "Your HOT has been deducted from your balance and undergoing a secure swap into HF. Your HF should appear in a few minutes."}
                 </p>
@@ -642,7 +642,7 @@ export class HotReserveSwap extends LiveLitElement {
                       ${truncateHash(this.swap!.reserver)}
                     </div>
                   `}
-        ${this.swapSuccess
+        ${this.sent
           ? ""
           : this.showWarning
             ? html`

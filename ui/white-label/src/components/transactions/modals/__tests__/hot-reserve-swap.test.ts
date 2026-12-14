@@ -325,4 +325,28 @@ describe("hot-reserve-swap from HF to HOT", () => {
       "Swap Initiated Your HF has been deducted from your balance and is undergoing a secure swap into HOT. Your HOT should appear in a few minutes."
     );
   });
+
+  it("sends nothing from a form reopened while a swap sends, and shows and watches the swap it sent", async () => {
+    let sent!: (commitment: { id: string }) => void;
+    createCommitmentMock.mockReturnValue(new Promise(resolve => (sent = resolve)));
+    const el = await openOut({ allowance: "25", reserve: "500" });
+    const sending = el.handleSubmit(new Event("submit"));
+    el.isOpen = false;
+    await settle(el);
+    Object.assign(el, { direction: "in", isOpen: true });
+    await settle(el);
+
+    const resending = el.handleSubmit(new Event("submit"));
+    sent({ id: "uhCkk_swap" });
+    await Promise.all([sending, resending]);
+    await settle(el);
+
+    expect(createCommitmentMock).toHaveBeenCalledOnce();
+    expect(shown(el)).toContain("Swap HF to HOT");
+    expect(byTestid(el, "unyt-swap-sent").textContent).toContain("Your HF has been deducted");
+    expect(watchedTransactionsDB.watchItem).toHaveBeenLastCalledWith(
+      "uhCkk_swap",
+      "HF to HOT Swap"
+    );
+  });
 });
