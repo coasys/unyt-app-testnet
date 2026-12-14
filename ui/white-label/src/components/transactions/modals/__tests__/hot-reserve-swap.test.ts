@@ -233,13 +233,19 @@ describe("hot-reserve-swap from HF to HOT", () => {
   });
 
   it.each([
-    ["the allowance", { allowance: "25", reserve: "500" }],
-    ["the reserve", { allowance: "500", reserve: "25" }],
-  ])("allows up to %s where it is the lesser, with no warning first", async (_, exit) => {
+    ["the allowance", { allowance: "25", reserve: "500" }, "60", "0", "25"],
+    ["the reserve", { allowance: "500", reserve: "25" }, "60", "0", "25"],
+    ["the HF a proposal leaves", { allowance: "25", reserve: "500" }, "0.3", "-0.1", "0.2"],
+  ])("starts at %s, the least, with no warning first", async (_, exit, hf, proposed, amount) => {
+    vi.mocked(storeStub.ledger.get).mockReturnValue({
+      status: "completed",
+      value: [{ balance: { "0": hf }, proposed_balance: { "0": proposed } }],
+    } as any);
     const el = await openOut(exit);
 
     expect(byTestid(el, "unyt-swap-warning")).toBeNull();
-    expect(el._debitAmount).toBe("25");
+    expect(el._debitAmount).toBe(amount);
+    expect(byTestid(el, "unyt-swap-submit").hasAttribute("disabled")).toBe(false);
     expect(byTestid(el, "unyt-swap-amount-note").textContent.trim()).toBe("Allowed: 25 HF");
     expect(shown(el)).toContain("Swap HF to HOT");
     expect(shown(el)).toContain(

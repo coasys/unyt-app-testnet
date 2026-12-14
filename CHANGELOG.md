@@ -8,6 +8,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+
+- UI: **Swap HOT to HF fills in and checks against your exact HOT balance.**
+
 ### Added
 
 - CLI: **`unyt_cli zome_call reserver --hot-exit-list` swaps HF back for HOT, up to the HF the listed agreements paid each agent.**
