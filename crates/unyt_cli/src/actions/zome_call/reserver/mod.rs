@@ -747,7 +747,7 @@ async fn swap_out(
                 calls
                     .reject(id, NOT_NOW.to_string())
                     .await
-                    .context("rejecting it after an invalid accept")?;
+                    .with_context(|| format!("rejecting it after an invalid accept: {e:#}"))?;
                 Ok(format!("rejected: its accept is invalid: {e:#}"))
             }
             CommitError::Undecided(e) => {
