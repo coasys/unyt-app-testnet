@@ -160,12 +160,7 @@ async fn run_once(
         .with_context(nothing)?;
     let window = reserve_window(&agreement).with_context(nothing)?;
 
-    let actionable: Actionable = agent
-        .call(
-            "get_actionable_transactions",
-            ZomeFnInput::<Vec<Link>>::new(vec![], Some(false)),
-        )
-        .await?;
+    let actionable = actionable(agent).await?;
     if let Some(unlowered) = unlowered {
         // A swap out that still waits was never accepted.
         let waiting: BTreeSet<&ActionHashB64> = actionable
@@ -280,11 +275,21 @@ async fn lanes_in_force(agent: &impl Transactor) -> Result<Vec<(ActionHash, Lane
     Ok(definitions)
 }
 
+async fn actionable(agent: &impl Transactor) -> Result<Actionable> {
+    agent
+        .call(
+            "get_actionable_transactions",
+            ZomeFnInput::<Vec<Link>>::new(vec![], Some(false)),
+        )
+        .await
+}
+
 trait Calls {
     async fn history(&self, high_boundary: Option<u32>) -> Result<History>;
     async fn author_chain(&self, commitment: &ActionHashB64) -> Result<Vec<Counted>>;
     async fn reserve(&self, commitment: &ActionHashB64) -> Result<()>;
     async fn accept(&self, commitment: &ActionHashB64) -> Result<()>;
+    async fn waits(&self, commitment: &ActionHashB64) -> Result<bool>;
     async fn reject(&self, commitment: &ActionHashB64, note: String) -> Result<()>;
     fn reserver(&self) -> &AgentPubKey;
 }
@@ -343,6 +348,14 @@ impl<T: Transactor> Calls for Conductor<'_, T> {
             )
             .await?;
         Ok(())
+    }
+
+    async fn waits(&self, commitment: &ActionHashB64) -> Result<bool> {
+        Ok(actionable(self.agent)
+            .await?
+            .commitment_actionable
+            .iter()
+            .any(|waiting| &waiting.id == commitment))
     }
 
     async fn reject(&self, commitment: &ActionHashB64, note: String) -> Result<()> {
@@ -743,12 +756,24 @@ async fn swap_out(
     }
     if let Err(e) = calls.accept(id).await {
         return match commit_error(e) {
-            CommitError::Refused(e) => {
+            CommitError::Refused(e)
+                if calls
+                    .waits(id)
+                    .await
+                    .context("checking it still waits after a refused accept")? =>
+            {
                 calls
                     .reject(id, NOT_NOW.to_string())
                     .await
                     .with_context(|| format!("rejecting it after an invalid accept: {e:#}"))?;
                 Ok(format!("rejected: its accept is invalid: {e:#}"))
+            }
+            CommitError::Refused(e) => {
+                unlowered.insert(id.clone(), commitment.committed_at);
+                Ok(format!(
+                    "accepted earlier, as it no longer waits after a refused accept ({e:#}); \
+                     its reserve is left for the next pass"
+                ))
             }
             CommitError::Undecided(e) => {
                 // An accept that answers with an error can still land: once its
@@ -1092,6 +1117,7 @@ mod tests {
         notes: RefCell<Vec<String>>,
         failing: Vec<&'static str>,
         timing_out: Vec<&'static str>,
+        waiting: bool,
         pages: Vec<History>,
         asked: RefCell<Vec<Option<u32>>>,
         author_chains: HashMap<ActionHashB64, Vec<Counted>>,
@@ -1105,6 +1131,7 @@ mod tests {
                 notes: RefCell::default(),
                 failing: vec![],
                 timing_out: vec![],
+                waiting: true,
                 pages,
                 asked: RefCell::default(),
                 author_chains: HashMap::new(),
@@ -1123,6 +1150,11 @@ mod tests {
 
         fn timing_out(mut self, calls: &[&'static str]) -> Self {
             self.timing_out = calls.to_vec();
+            self
+        }
+
+        fn accepted_earlier(mut self) -> Self {
+            self.waiting = false;
             self
         }
 
@@ -1163,6 +1195,9 @@ mod tests {
         }
         async fn accept(&self, commitment: &ActionHashB64) -> Result<()> {
             self.made("accept", commitment)
+        }
+        async fn waits(&self, commitment: &ActionHashB64) -> Result<bool> {
+            self.made("waits", commitment).map(|()| self.waiting)
         }
         async fn reject(&self, commitment: &ActionHashB64, note: String) -> Result<()> {
             self.notes.borrow_mut().push(note);
@@ -1520,8 +1555,30 @@ mod tests {
             .await,
             "rejected: its accept is invalid: accept failed"
         );
-        assert_eq!(refused.calls.take(), called(3, &["accept", "reject"]));
+        assert_eq!(
+            refused.calls.take(),
+            called(3, &["accept", "waits", "reject"])
+        );
         assert_eq!(refused.notes.take(), vec![NOT_NOW]);
+        let accepted_earlier = failing(&["accept"])
+            .authoring(4, collecting("1"))
+            .accepted_earlier();
+        assert_eq!(
+            swap_out_answer(
+                &accepted_earlier,
+                &list,
+                "100",
+                &swapping_out(4, 40, "1"),
+                &mut unlowered
+            )
+            .await,
+            "accepted earlier, as it no longer waits after a refused accept (accept failed); \
+             its reserve is left for the next pass"
+        );
+        assert_eq!(
+            accepted_earlier.calls.take(),
+            called(4, &["accept", "waits"])
+        );
 
         let pass = |calls: Recorded, unlowered: Unlowered| async move {
             let mut kept = Some(unlowered);
@@ -1542,10 +1599,18 @@ mod tests {
             pass(Recorded::on(chain(&[])).failing(&["reserve"]), unlowered).await;
         assert_eq!(
             calls,
-            [called(1, &["reserve"]), called(2, &["reserve"])].concat()
+            [
+                called(1, &["reserve"]),
+                called(2, &["reserve"]),
+                called(4, &["reserve"])
+            ]
+            .concat()
         );
         let (calls, unlowered) = pass(Recorded::on(chain(&[2])), unlowered).await;
-        assert_eq!(calls, called(1, &["reserve"]));
+        assert_eq!(
+            calls,
+            [called(1, &["reserve"]), called(4, &["reserve"])].concat()
+        );
         assert_eq!(unlowered, Unlowered::default());
     }
 
