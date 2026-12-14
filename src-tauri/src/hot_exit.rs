@@ -88,7 +88,7 @@ async fn allowance_of(
         &list,
         &whole_chain(caller, cell_id).await?,
     )
-    .map_err(|e| format!("{e:?}"))?;
+    .map_err(|e| format!("Counting the HOT exit allowance: {e:?}"))?;
     let summary: AgentSlice = call(
         caller,
         cell_id,

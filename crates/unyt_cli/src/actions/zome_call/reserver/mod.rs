@@ -1,5 +1,6 @@
 mod author_chain;
 
+use super::voucher_payer::tick::{commit_error, CommitError};
 use super::Transactor;
 use crate::CommonOpts;
 use anyhow::{anyhow, Context, Result};
@@ -16,12 +17,12 @@ use rave_engine::types::entries::{
     SmartAgreementExt, EXECUTED_TIMESTAMP_TOLERANCE,
 };
 use rave_engine::types::{
-    AcceptInput, Actionable, History, Pagination, RejectInput, Transaction, TransactionDetails,
-    UnitMap, ZomeFnInput,
+    AcceptInput, Actionable, History, Ledger, Pagination, RejectInput, Transaction,
+    TransactionDetails, UnitMap, ZomeFnInput,
 };
 use serde::de::IgnoredAny;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::time::Duration;
 use tracing::warn;
@@ -50,10 +51,13 @@ pub async fn reserver(
     }
 }
 
-/// Swap outs this agent accepted, or may have accepted, that no run names yet.
-/// The first pass after a start or a reconnect finds them on the whole chain,
-/// and later passes keep them here.
-type Unlowered = BTreeSet<(Timestamp, ActionHashB64)>;
+/// Swap outs this agent accepted, or may have accepted, that no run names yet,
+/// each with the time a pass reads its chain back to for it. The first pass
+/// after a start or a reconnect finds them on the whole chain, and later passes
+/// keep them here.
+type Unlowered = BTreeMap<ActionHashB64, Timestamp>;
+
+const NOT_NOW: &str = "The HOT Reserve could not take this swap now.";
 
 /// The version `--hot-exit-list` names, read each pass until one read succeeds.
 struct HotExitList {
@@ -169,13 +173,22 @@ async fn run_once(
             .iter()
             .map(|commitment| &commitment.id)
             .collect();
-        unlowered.retain(|(_, id)| !waiting.contains(id));
+        unlowered.retain(|id, _| !waiting.contains(id));
     }
     let pending = pending(agent, actionable.commitment_actionable).await;
     let swap_outs = match hot_exit {
         None => SwapOuts::Off,
         Some(named) => match named.read(agent).await {
-            Ok(list) => SwapOuts::Listed(list),
+            Ok(list) => match agent.call::<_, Ledger>("get_ledger", ()).await {
+                Ok(ledger) => SwapOuts::Listed {
+                    list,
+                    hot: ledger.balance.get_safe(&units.debit_unit_index),
+                },
+                Err(e) => {
+                    eprintln!("Swap outs wait: the reserver's HOT does not read: {e:#}");
+                    SwapOuts::Waiting
+                }
+            },
             Err(e) => {
                 eprintln!(
                     "Swap outs wait: the HOT exit list {} does not read: {e:#}",
@@ -207,9 +220,11 @@ async fn run_once(
 enum SwapOuts<'a> {
     /// Rejected, as any commitment that is not a swap in.
     Off,
-    /// Not at all: the list does not read.
+    /// Not at all: the list or the reserver's HOT does not read.
     Waiting,
-    Listed(&'a ApprovedList),
+    /// `hot` is what this agent held as the pass began: an accept in the pass
+    /// does not lower it.
+    Listed { list: &'a ApprovedList, hot: ZFuel },
 }
 
 /// A commitment to answer, dated by its action as the agreement dates it.
@@ -271,7 +286,6 @@ trait Calls {
     async fn reserve(&self, commitment: &ActionHashB64) -> Result<()>;
     async fn accept(&self, commitment: &ActionHashB64) -> Result<()>;
     async fn reject(&self, commitment: &ActionHashB64, note: String) -> Result<()>;
-    fn adjustment(&self) -> &ActionHash;
     fn reserver(&self) -> &AgentPubKey;
 }
 
@@ -345,10 +359,6 @@ impl<T: Transactor> Calls for Conductor<'_, T> {
         Ok(())
     }
 
-    fn adjustment(&self) -> &ActionHash {
-        &self.lane.adjustment
-    }
-
     fn reserver(&self) -> &AgentPubKey {
         &self.reserver
     }
@@ -378,7 +388,7 @@ async fn chain_back_to(calls: &impl Calls, since: Option<Timestamp>) -> Result<V
 fn accepted_swap_out(
     units: &ReserveUnits,
     item: &Transaction,
-) -> Option<(Timestamp, ActionHashB64)> {
+) -> Option<(ActionHashB64, Timestamp)> {
     let TransactionDetails::Accept { .. } = item.details else {
         return None;
     };
@@ -388,7 +398,7 @@ fn accepted_swap_out(
             TransactionDetails::Commitment { .. }
                 if units.swaps_out(&answered.amount).is_some() =>
             {
-                Some((answered.timestamp, answered.id.clone()))
+                Some((answered.id.clone(), answered.timestamp))
             }
             _ => None,
         })
@@ -461,25 +471,19 @@ fn oldest_first(mut commitments: Vec<Pending>) -> Vec<Pending> {
     commitments
 }
 
-/// The agreement and the commitment of each run on this agent's chain that
-/// cites one.
-fn runs_citing(items: &[Transaction]) -> impl Iterator<Item = (ActionHash, ActionHashB64)> + '_ {
-    items.iter().filter_map(|item| match &item.details {
-        TransactionDetails::RAVE {
-            smart_agreement,
-            required_inputs,
-            ..
-        } => required_inputs
-            .recorded_action_hash("commitment")
-            .map(|cited| (smart_agreement.clone().into(), cited.into())),
-        _ => None,
-    })
-}
-
-fn cited_by_runs_of(adjustment: &ActionHash, items: &[Transaction]) -> Vec<ActionHashB64> {
-    runs_citing(items)
-        .filter(|(agreement, _)| agreement == adjustment)
-        .map(|(_, cited)| cited)
+/// The commitments runs on this agent's chain cite. A run of an earlier
+/// adjustment counts: the total a later one opens at already holds its change.
+fn cited_by_runs(items: &[Transaction]) -> BTreeSet<ActionHashB64> {
+    items
+        .iter()
+        .filter_map(|item| match &item.details {
+            TransactionDetails::RAVE {
+                required_inputs, ..
+            } => required_inputs
+                .recorded_action_hash("commitment")
+                .map(Into::into),
+            _ => None,
+        })
         .collect()
 }
 
@@ -505,7 +509,11 @@ enum Step<'a> {
     Accept,
     ReserveThenAccept,
     ListUnread,
-    SwapOut { paid: ZFuel, list: &'a ApprovedList },
+    SwapOut {
+        paid: ZFuel,
+        list: &'a ApprovedList,
+        hot: ZFuel,
+    },
 }
 
 struct Window {
@@ -554,7 +562,11 @@ fn step<'a>(
     }
     let swap_out = match (Swap::of(units, &commitment.amount), swap_outs) {
         (Some(Swap::In), _) => None,
-        (Some(Swap::Out(paid)), SwapOuts::Listed(list)) => Some(Step::SwapOut { paid, list }),
+        (Some(Swap::Out(paid)), SwapOuts::Listed { list, hot }) => Some(Step::SwapOut {
+            paid,
+            list,
+            hot: *hot,
+        }),
         (Some(Swap::Out(_)), SwapOuts::Waiting) => return Step::ListUnread,
         _ => {
             let (debit, credit) = (&units.debit_unit_index, &units.credit_unit_index);
@@ -627,8 +639,8 @@ async fn work_through(
                     .map(|()| "reserved and accepted".to_string()),
                 Err(e) => Err(e.context("reserving")),
             },
-            Step::SwapOut { paid, list } => {
-                swap_out(calls, units, list, commitment, paid, unlowered).await
+            Step::SwapOut { paid, list, hot } => {
+                swap_out(calls, units, list, hot, commitment, paid, unlowered).await
             }
         };
         match done {
@@ -639,8 +651,8 @@ async fn work_through(
     Ok(())
 }
 
-/// Answers the commitments runs of the adjustment name, and `unlowered`, built
-/// from a whole chain read on the first pass, less the swap outs a run names.
+/// Answers the commitments runs name, and `unlowered`, built from a whole chain
+/// read on the first pass, less those commitments.
 async fn read_chain<'u>(
     calls: &impl Calls,
     units: &ReserveUnits,
@@ -657,7 +669,7 @@ async fn read_chain<'u>(
                     Swap::of(units, &commitment.amount).is_some() && commitment.committed_at < now
                 })
                 .map(|commitment| commitment.committed_at)
-                .chain(unlowered.first().map(|(at, _)| *at))
+                .chain(unlowered.values().copied())
                 .min();
             match oldest {
                 Some(since) => chain_back_to(calls, Some(since)).await?,
@@ -665,27 +677,25 @@ async fn read_chain<'u>(
             }
         }
     };
-    let reserved = cited_by_runs_of(calls.adjustment(), &chain)
-        .into_iter()
-        .collect();
     let unlowered = unlowered.get_or_insert_with(|| {
         chain
             .iter()
             .filter_map(|item| accepted_swap_out(units, item))
             .collect()
     });
-    // A run of an earlier adjustment counts: the total a later one opens at
-    // already holds its change.
-    let cited: BTreeSet<ActionHashB64> = runs_citing(&chain).map(|(_, cited)| cited).collect();
-    unlowered.retain(|(_, id)| !cited.contains(id));
+    let reserved = cited_by_runs(&chain);
+    unlowered.retain(|id, _| !reserved.contains(id));
     Ok((reserved, unlowered))
 }
 
 async fn lower(calls: &impl Calls, unlowered: &mut Unlowered) {
-    for (at, id) in unlowered.clone() {
+    let mut oldest_first: Vec<(Timestamp, ActionHashB64)> =
+        unlowered.iter().map(|(id, at)| (*at, id.clone())).collect();
+    oldest_first.sort();
+    for (_, id) in oldest_first {
         match calls.reserve(&id).await {
             Ok(()) => {
-                unlowered.remove(&(at, id.clone()));
+                unlowered.remove(&id);
                 println!("Commitment {id} reserved");
             }
             Err(e) => eprintln!("Commitment {id} left for the next pass: reserving: {e:#}"),
@@ -697,11 +707,21 @@ async fn swap_out(
     calls: &impl Calls,
     units: &ReserveUnits,
     list: &ApprovedList,
+    hot: ZFuel,
     commitment: &Pending,
     paid: ZFuel,
     unlowered: &mut Unlowered,
 ) -> Result<String> {
     let id = &commitment.id;
+    if paid > hot {
+        calls
+            .reject(id, NOT_NOW.to_string())
+            .await
+            .context("rejecting it over the HOT held")?;
+        return Ok(format!(
+            "rejected: it pays {paid} HF and the reserver holds {hot} HOT"
+        ));
+    }
     let chain = calls
         .author_chain(id)
         .await
@@ -722,15 +742,26 @@ async fn swap_out(
         ));
     }
     if let Err(e) = calls.accept(id).await {
-        // An accept that answers with an error can still land: once its
-        // commitment no longer waits, a pass lowers for it.
-        unlowered.insert((commitment.committed_at, id.clone()));
-        return Err(e.context("accepting"));
+        return match commit_error(e) {
+            CommitError::Refused(e) => {
+                calls
+                    .reject(id, NOT_NOW.to_string())
+                    .await
+                    .context("rejecting it after an invalid accept")?;
+                Ok(format!("rejected: its accept is invalid: {e:#}"))
+            }
+            CommitError::Undecided(e) => {
+                // An accept that answers with an error can still land: once its
+                // commitment no longer waits, a pass lowers for it.
+                unlowered.insert(id.clone(), commitment.committed_at);
+                Err(e.context("accepting"))
+            }
+        };
     }
     match calls.reserve(id).await {
         Ok(()) => Ok("accepted and reserved".to_string()),
         Err(e) => {
-            unlowered.insert((commitment.committed_at, id.clone()));
+            unlowered.insert(id.clone(), commitment.committed_at);
             Ok(format!(
                 "accepted; its reserve is left for the next pass: {e:#}"
             ))
@@ -1028,17 +1059,14 @@ mod tests {
     }
 
     #[test]
-    fn only_runs_of_the_adjustment_name_a_commitment_reserved() {
-        let reserved = cited_by_runs_of(
-            &hash(40),
-            &[
-                run_of(hash(40), Some(hash(1).into()), 50),
-                run_of(hash(41), Some(hash(2).into()), 50),
-                run_of(hash(40), None, 50),
-                committed(50),
-            ],
-        );
-        assert_eq!(reserved, vec![ActionHashB64::from(hash(1))]);
+    fn a_run_of_any_adjustment_names_a_commitment_reserved() {
+        let reserved = cited_by_runs(&[
+            run_of(hash(40), Some(hash(1).into()), 50),
+            run_of(hash(39), Some(hash(2).into()), 50),
+            run_of(hash(40), None, 50),
+            committed(50),
+        ]);
+        assert_eq!(reserved, BTreeSet::from([hash(1).into(), hash(2).into()]));
     }
 
     fn page(items: Vec<Transaction>, low_boundary: u32, end_of_chain: bool) -> History {
@@ -1059,11 +1087,11 @@ mod tests {
     }
 
     struct Recorded {
-        adjustment: ActionHash,
         reserver: AgentPubKey,
         calls: RefCell<Vec<String>>,
         notes: RefCell<Vec<String>>,
         failing: Vec<&'static str>,
+        timing_out: Vec<&'static str>,
         pages: Vec<History>,
         asked: RefCell<Vec<Option<u32>>>,
         author_chains: HashMap<ActionHashB64, Vec<Counted>>,
@@ -1072,11 +1100,11 @@ mod tests {
     impl Recorded {
         fn on(pages: Vec<History>) -> Self {
             Self {
-                adjustment: hash(40),
                 reserver: reserver(),
                 calls: RefCell::default(),
                 notes: RefCell::default(),
                 failing: vec![],
+                timing_out: vec![],
                 pages,
                 asked: RefCell::default(),
                 author_chains: HashMap::new(),
@@ -1093,10 +1121,18 @@ mod tests {
             self
         }
 
+        fn timing_out(mut self, calls: &[&'static str]) -> Self {
+            self.timing_out = calls.to_vec();
+            self
+        }
+
         fn made(&self, call: &'static str, commitment: &ActionHashB64) -> Result<()> {
             self.calls.borrow_mut().push(format!("{call} {commitment}"));
             if self.failing.contains(&call) {
                 anyhow::bail!("{call} failed");
+            }
+            if self.timing_out.contains(&call) {
+                anyhow::bail!("Websocket error: Timeout");
             }
             Ok(())
         }
@@ -1131,9 +1167,6 @@ mod tests {
         async fn reject(&self, commitment: &ActionHashB64, note: String) -> Result<()> {
             self.notes.borrow_mut().push(note);
             self.made("reject", commitment)
-        }
-        fn adjustment(&self) -> &ActionHash {
-            &self.adjustment
         }
         fn reserver(&self) -> &AgentPubKey {
             &self.reserver
@@ -1294,25 +1327,22 @@ mod tests {
         );
         assert_eq!(swapped_out.notes.take(), vec![swap_in_only]);
 
-        worked_on(
-            &SwapOuts::Listed(&ApprovedList::default()),
-            THREE_HOURS,
-            &calls,
-            unequal(),
-        )
-        .await;
-        assert_eq!(
-            calls.notes.take(),
-            vec![format!(
-                "{swap_in_only}, or an amount of unit 0 for the same amount of unit 1"
-            )]
-        );
+        let list = ApprovedList::default();
+        for swap_outs in [SwapOuts::Waiting, holding(&list, "100")] {
+            worked_on(&swap_outs, THREE_HOURS, &calls, unequal()).await;
+            assert_eq!(
+                calls.notes.take(),
+                vec![format!(
+                    "{swap_in_only}, or an amount of unit 0 for the same amount of unit 1"
+                )]
+            );
+        }
     }
 
     #[tokio::test]
     async fn a_commitment_a_run_names_is_accepted_with_or_without_a_list() {
         let list = ApprovedList::default();
-        for swap_outs in [SwapOuts::Off, SwapOuts::Waiting, SwapOuts::Listed(&list)] {
+        for swap_outs in [SwapOuts::Off, SwapOuts::Waiting, holding(&list, "100")] {
             let calls = Recorded::on(chain(&[1]));
             assert_eq!(
                 worked_on(
@@ -1350,6 +1380,13 @@ mod tests {
         }
     }
 
+    fn holding<'a>(list: &'a ApprovedList, hot: &str) -> SwapOuts<'a> {
+        SwapOuts::Listed {
+            list,
+            hot: hot.parse().unwrap(),
+        }
+    }
+
     #[tokio::test]
     async fn a_swap_out_its_author_can_afford_is_accepted_then_reserved_and_one_more_is_rejected() {
         let list = listing_50();
@@ -1364,34 +1401,50 @@ mod tests {
             .authoring(2, paid_before);
         assert_eq!(
             worked_on(
-                &SwapOuts::Listed(&list),
+                &holding(&list, "3"),
                 THREE_HOURS,
                 &calls,
-                vec![swapping_out(1, 10, "3"), swapping_out(2, 20, "2.000001")]
+                vec![
+                    swapping_out(1, 10, "3"),
+                    swapping_out(2, 20, "2.000001"),
+                    swapping_out(3, 30, "3.000001")
+                ]
             )
             .await,
-            [called(1, &["accept", "reserve"]), called(2, &["reject"])].concat()
+            [
+                called(1, &["accept", "reserve"]),
+                called(2, &["reject"]),
+                called(3, &["reject"])
+            ]
+            .concat()
         );
         assert_eq!(
             calls.notes.take(),
-            vec!["This swap is more than the HF you can swap now."]
+            vec!["This swap is more than the HF you can swap now.", NOT_NOW]
         );
 
         let pending = swapping_out(2, 20, "2.000001");
         assert_eq!(
-            swap_out_answer(&calls, &list, &pending, &mut Unlowered::default()).await,
+            swap_out_answer(&calls, &list, "3", &pending, &mut Unlowered::default()).await,
             "rejected: it pays 2.000001 HF and its author can swap 2 (collected 5, swapped 3)"
+        );
+        let unpayable = swapping_out(3, 30, "3.000001");
+        assert_eq!(
+            swap_out_answer(&calls, &list, "3", &unpayable, &mut Unlowered::default()).await,
+            "rejected: it pays 3.000001 HF and the reserver holds 3 HOT"
         );
     }
 
     async fn swap_out_answer(
         calls: &Recorded,
         list: &ApprovedList,
+        hot: &str,
         commitment: &Pending,
         unlowered: &mut Unlowered,
     ) -> String {
         let paid = hot_for_hf().swaps_out(&commitment.amount).unwrap();
-        swap_out(calls, &hot_for_hf(), list, commitment, paid, unlowered)
+        let hot = hot.parse().unwrap();
+        swap_out(calls, &hot_for_hf(), list, hot, commitment, paid, unlowered)
             .await
             .unwrap_or_else(|e| format!("left: {e:#}"))
     }
@@ -1409,9 +1462,9 @@ mod tests {
         .is_empty());
 
         let list = listing_50();
-        let calls = Recorded::on(chain(&[]));
+        let calls = Recorded::on(chain(&[])).authoring(2, collecting("1"));
         assert!(worked_on(
-            &SwapOuts::Listed(&list),
+            &holding(&list, "100"),
             THREE_HOURS,
             &calls,
             vec![swapping_out(1, 10, "1"), swapping_out(2, 100, "1")]
@@ -1422,6 +1475,7 @@ mod tests {
             swap_out_answer(
                 &calls,
                 &list,
+                "100",
                 &swapping_out(1, 10, "1"),
                 &mut Unlowered::default()
             )
@@ -1440,19 +1494,34 @@ mod tests {
         };
         let mut unlowered = Unlowered::default();
         let (first, second) = (swapping_out(1, 10, "1"), swapping_out(2, 20, "1"));
+        let timing_out = failing(&[]).timing_out(&["accept"]);
         assert_eq!(
-            swap_out_answer(&failing(&["accept"]), &list, &first, &mut unlowered).await,
-            "left: accepting: accept failed"
+            swap_out_answer(&timing_out, &list, "100", &first, &mut unlowered).await,
+            "left: accepting: Websocket error: Timeout"
         );
         let reserve_failing = failing(&["reserve"]).authoring(2, collecting("1"));
         assert_eq!(
-            swap_out_answer(&reserve_failing, &list, &second, &mut unlowered).await,
+            swap_out_answer(&reserve_failing, &list, "100", &second, &mut unlowered).await,
             "accepted; its reserve is left for the next pass: reserve failed"
         );
         assert_eq!(
             reserve_failing.calls.take(),
             called(2, &["accept", "reserve"])
         );
+        let refused = failing(&["accept"]).authoring(3, collecting("1"));
+        assert_eq!(
+            swap_out_answer(
+                &refused,
+                &list,
+                "100",
+                &swapping_out(3, 30, "1"),
+                &mut unlowered
+            )
+            .await,
+            "rejected: its accept is invalid: accept failed"
+        );
+        assert_eq!(refused.calls.take(), called(3, &["accept", "reject"]));
+        assert_eq!(refused.notes.take(), vec![NOT_NOW]);
 
         let pass = |calls: Recorded, unlowered: Unlowered| async move {
             let mut kept = Some(unlowered);
@@ -1612,6 +1681,11 @@ mod tests {
                     reject_actionable: vec![],
                 }),
                 "get_history" => ExternIO::encode(page(vec![], 0, true)),
+                "get_data_blob" => {
+                    let id: ActionHash = input.decode()?;
+                    ExternIO::encode(DataBlobExt::from(listing_50().blob()?, id, at(0), agent(1)))
+                }
+                "get_ledger" => anyhow::bail!("no ledger"),
                 "execute_rave" => {
                     self.runs.borrow_mut().push(input.decode()?);
                     ExternIO::encode(())
@@ -1686,7 +1760,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pass_answers_on_the_lane_in_force_naming_it_what_its_records_date_before_now_and_lowers_none_still_waiting(
+    async fn a_pass_answers_on_the_lane_in_force_naming_it_what_its_records_date_before_now_lowers_none_still_waiting_and_no_swap_out_while_its_hot_does_not_read(
     ) {
         let named = lane(Some(ME), Some(41));
         let lapsed = lane(Some(ME), Some(43));
@@ -1696,6 +1770,7 @@ mod tests {
             commitment(3, 20, vec![(1, "5"), (0, "5")]),
             swap(1, now - 60_000_000),
             swap(2, now + 60_000_000),
+            swapping_out(5, now - 60_000_000, "1"),
         ];
         let served = Served {
             me: agent(ME).into(),
@@ -1738,8 +1813,9 @@ mod tests {
             answered: RefCell::default(),
         };
 
-        let mut unlowered = Some(Unlowered::from([(at(5), hash(1).into())]));
-        run_once(&served, &mut None, &mut unlowered)
+        let mut unlowered = Some(Unlowered::from([(hash(1).into(), at(5))]));
+        let mut hot_exit = Some(HotExitList::named(hash(70).into()));
+        run_once(&served, &mut hot_exit, &mut unlowered)
             .await
             .expect("the pass runs");
         assert_eq!(unlowered, Some(Unlowered::default()));

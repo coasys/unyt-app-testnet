@@ -185,7 +185,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_refuses_an_unknown_agreement_and_writes_over_the_progenitors_newest_version() {
+    async fn add_and_remove_write_over_the_progenitors_newest_version_list_writes_nothing_and_add_refuses_an_unknown_agreement(
+    ) {
         let network = |versions| Network {
             versions,
             written: RefCell::default(),
@@ -196,6 +197,10 @@ mod tests {
         };
 
         let empty = network(vec![]);
+        assert_eq!(
+            run(&empty, HotExitCmd::List).await.unwrap(),
+            Listed::default()
+        );
         assert!(run(&empty, add(9)).await.is_err());
         assert_eq!(run(&empty, add(KNOWN)).await.unwrap(), written(&[KNOWN]));
         assert_eq!(empty.written.take(), vec![("create", None, list(&[KNOWN]))]);
@@ -212,6 +217,14 @@ mod tests {
         assert_eq!(
             listed.written.take(),
             vec![("update", Some(hash(11).into()), list(&[40, KNOWN]))]
+        );
+        let remove = HotExitCmd::Remove {
+            agreement: hash(40),
+        };
+        assert_eq!(run(&listed, remove).await.unwrap(), written(&[]));
+        assert_eq!(
+            listed.written.take(),
+            vec![("update", Some(hash(11).into()), list(&[]))]
         );
     }
 
