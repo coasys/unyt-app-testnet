@@ -276,6 +276,13 @@ describe("hot-reserve-swap from HF to HOT", () => {
       "Allowed: 25 HF",
       "Enter an amount to swap",
     ],
+    [
+      "an exponent amount",
+      { allowance: "25", reserve: "500" },
+      "1.234000e-3",
+      "Allowed: 25 HF",
+      "Enter an amount to swap",
+    ],
   ])("disables Swap and sends nothing for %s", async (_, exit, amount, message, refusal) => {
     const el = await openOut(exit);
     const input = amountInput(el);

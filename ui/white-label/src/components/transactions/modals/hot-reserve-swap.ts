@@ -275,7 +275,7 @@ export class HotReserveSwap extends LiveLitElement {
     let value = input.value;
     const precision = this.unitPrecision(this.debitUnit);
     const dot = value.indexOf(".");
-    if (dot !== -1 && value.length - dot - 1 > precision) {
+    if (isDecimalText(value) && dot !== -1 && value.length - dot - 1 > precision) {
       value = value.slice(0, dot + 1 + precision);
       input.value = value;
     }
