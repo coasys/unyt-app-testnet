@@ -727,13 +727,8 @@ async fn swap_out(
 ) -> Result<String> {
     let id = &commitment.id;
     if paid > hot {
-        calls
-            .reject(id, NOT_NOW.to_string())
-            .await
-            .context("rejecting it over the HOT held")?;
-        return Ok(format!(
-            "rejected: it pays {paid} HF and the reserver holds {hot} HOT"
-        ));
+        let why = format!("it pays {paid} HF and the reserver holds {hot} HOT");
+        return reject_swap_out(calls, commitment, NOT_NOW, why, unlowered).await;
     }
     let chain = calls
         .author_chain(id)
@@ -742,38 +737,18 @@ async fn swap_out(
     let allowed = allowance(units, calls.reserver(), list, &chain)
         .map_err(|e| anyhow!("counting its author's allowance: {e:?}"))?;
     if paid > allowed.swappable {
-        calls
-            .reject(
-                id,
-                "This swap is more than the HF you can swap now.".to_string(),
-            )
-            .await
-            .context("rejecting it over the allowance")?;
-        return Ok(format!(
-            "rejected: it pays {paid} HF and its author can swap {} (collected {}, swapped {})",
+        let why = format!(
+            "it pays {paid} HF and its author can swap {} (collected {}, swapped {})",
             allowed.swappable, allowed.collected, allowed.swapped
-        ));
+        );
+        let note = "This swap is more than the HF you can swap now.";
+        return reject_swap_out(calls, commitment, note, why, unlowered).await;
     }
     if let Err(e) = calls.accept(id).await {
         return match commit_error(e) {
-            CommitError::Refused(e)
-                if calls
-                    .waits(id)
-                    .await
-                    .context("checking it still waits after a refused accept")? =>
-            {
-                calls
-                    .reject(id, NOT_NOW.to_string())
-                    .await
-                    .with_context(|| format!("rejecting it after an invalid accept: {e:#}"))?;
-                Ok(format!("rejected: its accept is invalid: {e:#}"))
-            }
             CommitError::Refused(e) => {
-                unlowered.insert(id.clone(), commitment.committed_at);
-                Ok(format!(
-                    "accepted earlier, as it no longer waits after a refused accept ({e:#}); \
-                     its reserve is left for the next pass"
-                ))
+                let why = format!("its accept is invalid: {e:#}");
+                reject_swap_out(calls, commitment, NOT_NOW, why, unlowered).await
             }
             CommitError::Undecided(e) => {
                 // An accept that answers with an error can still land: once its
@@ -790,6 +765,38 @@ async fn swap_out(
             Ok(format!(
                 "accepted; its reserve is left for the next pass: {e:#}"
             ))
+        }
+    }
+}
+
+/// The DNA refuses to reject a commitment its receiver accepted, so a refused
+/// reject of a commitment that no longer waits means an earlier accept landed.
+async fn reject_swap_out(
+    calls: &impl Calls,
+    commitment: &Pending,
+    note: &str,
+    why: String,
+    unlowered: &mut Unlowered,
+) -> Result<String> {
+    let id = &commitment.id;
+    let Err(e) = calls.reject(id, note.to_string()).await else {
+        return Ok(format!("rejected: {why}"));
+    };
+    match commit_error(e) {
+        CommitError::Refused(e)
+            if !calls
+                .waits(id)
+                .await
+                .context("checking it still waits after a refused reject")? =>
+        {
+            unlowered.insert(id.clone(), commitment.committed_at);
+            Ok(format!(
+                "accepted earlier, as it no longer waits after a refused reject ({e:#}); \
+                 its reserve is left for the next pass"
+            ))
+        }
+        CommitError::Refused(e) | CommitError::Undecided(e) => {
+            Err(e.context(format!("rejecting it, as {why}")))
         }
     }
 }
@@ -1555,12 +1562,9 @@ mod tests {
             .await,
             "rejected: its accept is invalid: accept failed"
         );
-        assert_eq!(
-            refused.calls.take(),
-            called(3, &["accept", "waits", "reject"])
-        );
+        assert_eq!(refused.calls.take(), called(3, &["accept", "reject"]));
         assert_eq!(refused.notes.take(), vec![NOT_NOW]);
-        let accepted_earlier = failing(&["accept"])
+        let accepted_earlier = failing(&["accept", "reject"])
             .authoring(4, collecting("1"))
             .accepted_earlier();
         assert_eq!(
@@ -1572,13 +1576,27 @@ mod tests {
                 &mut unlowered
             )
             .await,
-            "accepted earlier, as it no longer waits after a refused accept (accept failed); \
+            "accepted earlier, as it no longer waits after a refused reject (reject failed); \
              its reserve is left for the next pass"
         );
         assert_eq!(
             accepted_earlier.calls.take(),
-            called(4, &["accept", "waits"])
+            called(4, &["accept", "reject", "waits"])
         );
+        let over_hot = failing(&["reject"]).accepted_earlier();
+        assert_eq!(
+            swap_out_answer(
+                &over_hot,
+                &list,
+                "0.5",
+                &swapping_out(5, 50, "1"),
+                &mut unlowered
+            )
+            .await,
+            "accepted earlier, as it no longer waits after a refused reject (reject failed); \
+             its reserve is left for the next pass"
+        );
+        assert_eq!(over_hot.calls.take(), called(5, &["reject", "waits"]));
 
         let pass = |calls: Recorded, unlowered: Unlowered| async move {
             let mut kept = Some(unlowered);
@@ -1602,14 +1620,20 @@ mod tests {
             [
                 called(1, &["reserve"]),
                 called(2, &["reserve"]),
-                called(4, &["reserve"])
+                called(4, &["reserve"]),
+                called(5, &["reserve"])
             ]
             .concat()
         );
         let (calls, unlowered) = pass(Recorded::on(chain(&[2])), unlowered).await;
         assert_eq!(
             calls,
-            [called(1, &["reserve"]), called(4, &["reserve"])].concat()
+            [
+                called(1, &["reserve"]),
+                called(4, &["reserve"]),
+                called(5, &["reserve"])
+            ]
+            .concat()
         );
         assert_eq!(unlowered, Unlowered::default());
     }
