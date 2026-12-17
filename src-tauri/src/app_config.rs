@@ -40,7 +40,7 @@ impl AppConfig {
                 .unwrap_or_else(|| "Unyt".to_string()),
             app_id: format!("{APP_ID_PREFIX}-{}", version),
             // app_id: format!("{APP_ID_PREFIX}-{}", DNA_HASH.trim()),
-            network_seed: format!("{}-{}", handle.config().identifier, version),
+            network_seed: crate::coasys_testnet::NETWORK_SEED.to_string(),
         }
     }
 }

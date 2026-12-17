@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 use serde_json::Value;
 use std::env::VarError;
 
-const TESTNET_JOINING_SERVICE_URL: &str = "https://joining.unyt.dev";
+const TESTNET_JOINING_SERVICE_URL: &str = "https://hosting-dev.coasys.app";
 
 /// The source of `consts.rs` for tauri.conf.json `config`, built in the environment `env` reads.
 pub fn consts_rs(
@@ -37,9 +37,9 @@ pub fn consts_rs(
         release_repo,
         // Network endpoints set as build-time defaults; the same env vars set at runtime
         // override them (see `runtime::boot::holochain::network_env`). `""` means unset.
-        set("UNYT_BOOTSTRAP_URL").unwrap_or_default(),
-        set("UNYT_RELAY_URL").unwrap_or_default(),
-        set("UNYT_AUTH_SERVER_URL").unwrap_or_default(),
+        set("UNYT_BOOTSTRAP_URL").unwrap_or_else(|| "http://bootstrap.ad4m.dev:4433".into()),
+        set("UNYT_RELAY_URL").unwrap_or_else(|| "http://bootstrap.ad4m.dev:4433".into()),
+        set("UNYT_AUTH_SERVER_URL").unwrap_or_else(|| "https://1-0-0-auth.unyt.co".into()),
         set("UNYT_AUTH_RELAY").unwrap_or_default(),
     )
 }

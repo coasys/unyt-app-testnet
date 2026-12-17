@@ -12131,6 +12131,7 @@ dependencies = [
  "os_info",
  "percent-encoding",
  "rave_engine",
+ "rmp-serde",
  "secrecy",
  "semver",
  "serde",

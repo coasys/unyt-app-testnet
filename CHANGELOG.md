@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- App: Internal Coasys test-network build with separate identity, pinned membership and AD4M transport (no public binary releases).
+
 ### Fixed
 ### Added
 ### Changed

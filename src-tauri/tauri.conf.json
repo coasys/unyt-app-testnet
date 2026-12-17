@@ -1,8 +1,8 @@
 {
   "version": "1.0.3",
-  "productName": "Unyt Dev",
-  "identifier": "co.unyt.unyt-app.dev",
-  "mainBinaryName": "unyt-app-dev",
+  "productName": "Unyt (Coasys test)",
+  "identifier": "org.coasys.unyt-testnet",
+  "mainBinaryName": "coasys-unyt-testnet",
   "build": {
     "beforeDevCommand": "yarn workspace white-label start",
     "beforeBuildCommand": "make ci-build-ui",
@@ -72,9 +72,9 @@
       "requireSignedVersion": true
     },
     "deep-link": {
-      "mobile": [{ "scheme": ["unyt-app-dev"] }],
+      "mobile": [{ "scheme": ["coasys-unyt-testnet"] }],
       "desktop": {
-        "schemes": ["unyt-app-dev"]
+        "schemes": ["coasys-unyt-testnet"]
       }
     }
   }

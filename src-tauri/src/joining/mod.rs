@@ -698,7 +698,7 @@ pub(crate) fn build_yaml_properties(
     properties: Option<serde_json::Value>,
 ) -> Option<YamlProperties> {
     properties.and_then(|props| {
-        let yaml_val = yaml_serde::to_value(&props).ok()?;
+        let yaml_val = crate::coasys_testnet::canonical_properties(&props)?;
         info!("[joining] Forwarding DNA properties: {:?}", yaml_val);
         Some(YamlProperties::new(yaml_val))
     })
@@ -928,6 +928,24 @@ pub async fn install_network_app(
     } else {
         input.network_seed.clone()
     };
+
+    let properties = input.properties.as_ref();
+    crate::coasys_testnet::validate(
+        &network_seed,
+        properties
+            .and_then(|p| p.get("progenitor_pubkey"))
+            .and_then(|v| v.as_str()),
+        properties
+            .and_then(|p| p.get("joining_server_signer"))
+            .and_then(|v| v.as_str()),
+        properties
+            .and_then(|p| p.as_object())
+            .map_or(0, |p| p.len()),
+        input
+            .membrane_proofs
+            .get("alliance")
+            .is_some_and(|p| !p.is_empty()),
+    )?;
 
     let yaml_properties = build_yaml_properties(input.properties);
     let bundle = happ_bundle();
@@ -1470,6 +1488,23 @@ mod tests {
             serde_json::to_value(yaml.into_inner()).expect("yaml value re-serializes");
 
         assert_eq!(back, props, "properties must survive the JSON→YAML mapping");
+    }
+
+    #[test]
+    fn coasys_property_order_matches_ad4m_manifest() {
+        let properties = build_yaml_properties(Some(serde_json::json!({
+            "joining_server_signer": "signer",
+            "progenitor_pubkey": "progenitor",
+        })))
+        .unwrap();
+        let value = yaml_serde::to_value(properties).unwrap();
+        let names: Vec<_> = value
+            .as_mapping()
+            .unwrap()
+            .keys()
+            .map(|key| key.as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["progenitor_pubkey", "joining_server_signer"]);
     }
 
     #[test]

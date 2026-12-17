@@ -242,6 +242,10 @@ pub fn publish_started(app_handle: &AppHandle, status: EnvRuntimeStatus) {
 }
 
 fn auth_screen(runtime: &Runtime) -> EnvRuntimeStatus {
+    // A joining service does not imply transport authorization on our private net.
+    if hc_auth_config(&network_config()).is_none() {
+        return EnvRuntimeStatus::LairReady;
+    }
     let auth_status = runtime.hc_auth_status();
     match auth_status {
         HcAuthStatus::Authorized => {

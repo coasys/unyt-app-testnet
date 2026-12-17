@@ -1,3 +1,5 @@
+> **Coasys internal test fork:** see [coasys/README.md](coasys/README.md). FSL-1.1-ALv2 permits our internal integration testing, not competing commercial distribution; no trademark grant. No public binaries.
+
 # Unyt
 
 Unyt is peer-to-peer accounting software built on [Holochain](https://holochain.org): people and communities create their own units of account, transact in them, and run Smart Agreements whose every execution is verified by their peers. This repository holds the Unyt app: its DNA, the RAVE engine that runs Smart Agreements, the desktop and Android app, and its UI.

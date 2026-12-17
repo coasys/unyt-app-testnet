@@ -211,7 +211,9 @@ fn auth_flags(authenticated: bool, env: impl Fn(&str) -> Option<String>) -> (boo
 pub fn network_config() -> AppNetworkConfig {
     tracing::debug!(target: "unyt", "network_config: Creating network configuration");
 
-    let authenticated = joining_service_url().is_some();
+    // Coasys private testnet uses an ungated relay. Membership is still
+    // checked by the signed membrane proof; do not register with public hc-auth.
+    let authenticated = false;
     let mut network_config = base_network_config(authenticated);
     if authenticated {
         tracing::info!(target: "unyt", "network_config: Authenticated mode (hc-auth-iroh-unyt)");
@@ -262,12 +264,14 @@ fn auth_server_url(env: impl Fn(&str) -> Option<String>) -> String {
 /// authenticated bootstrap/relay). The `auth_bootstrap`/`auth_relay` flags
 /// mirror that config so the auth material is attached to the right requests.
 pub fn hc_auth_config(app_net_cfg: &AppNetworkConfig) -> Option<HcAuthConfig> {
-    joining_service_url().map(|_| HcAuthConfig {
-        auth_server_url: auth_server_url(network_env),
-        auth_bootstrap: app_net_cfg.auth_bootstrap,
-        auth_relay: app_net_cfg.auth_relay,
-        use_device_key: false,
-    })
+    joining_service_url()
+        .filter(|_| app_net_cfg.auth_bootstrap || app_net_cfg.auth_relay)
+        .map(|_| HcAuthConfig {
+            auth_server_url: auth_server_url(network_env),
+            auth_bootstrap: app_net_cfg.auth_bootstrap,
+            auth_relay: app_net_cfg.auth_relay,
+            use_device_key: false,
+        })
 }
 
 #[cfg(test)]

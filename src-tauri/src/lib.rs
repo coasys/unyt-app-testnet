@@ -3,6 +3,7 @@ mod account_restore;
 mod agent_key_backup;
 mod app_config;
 mod arc_factor;
+mod coasys_testnet;
 mod command_error;
 mod deep_link;
 mod joining;
@@ -349,13 +350,13 @@ mod tests {
     fn without_an_identity_file_the_app_is_unyt_dev_with_no_updater_key() {
         let dev = resolve(CONFIG, None);
         let conf = parse(CONFIG);
-        assert_eq!(conf["productName"], "Unyt Dev");
-        assert_eq!(dev.identifier_dir, "co.unyt.unyt-app.dev");
-        assert_eq!(dev.app_id_prefix, "unyt-app-dev");
-        assert_eq!(dev.deep_link_scheme, "unyt-app-dev");
+        assert_eq!(conf["productName"], "Unyt (Coasys test)");
+        assert_eq!(dev.identifier_dir, "org.coasys.unyt-testnet");
+        assert_eq!(dev.app_id_prefix, "coasys-unyt-testnet");
+        assert_eq!(dev.deep_link_scheme, "coasys-unyt-testnet");
         assert_eq!(
             conf["plugins"]["deep-link"]["mobile"][0]["scheme"][0],
-            "unyt-app-dev"
+            "coasys-unyt-testnet"
         );
         assert_eq!(dev.updater_pubkey, "");
     }
@@ -403,9 +404,9 @@ mod tests {
         let dev = consts_rs(CONFIG, env(&[]), "0.7.0");
         for line in [
             r#"HOLOCHAIN_ARC_FACTOR: &str = "";"#,
-            r#"IDENTIFIER_DIR: &str = "co.unyt.unyt-app.dev";"#,
-            r#"DEEP_LINK_SCHEME: &str = "unyt-app-dev";"#,
-            r#"JOINING_SERVICE_URL: &str = "https://joining.unyt.dev";"#,
+            r#"IDENTIFIER_DIR: &str = "org.coasys.unyt-testnet";"#,
+            r#"DEEP_LINK_SCHEME: &str = "coasys-unyt-testnet";"#,
+            r#"JOINING_SERVICE_URL: &str = "https://hosting-dev.coasys.app";"#,
             "RELEASE_REPO: Option<&str> = None;",
         ] {
             assert!(dev.contains(line), "{line} is not in\n{dev}");
@@ -451,7 +452,7 @@ mod tests {
     fn a_build_joins_through_testnets_joining_service_unless_it_names_another_or_none() {
         assert_eq!(
             joining_service_url(Err(VarError::NotPresent)),
-            "https://joining.unyt.dev"
+            "https://hosting-dev.coasys.app"
         );
         assert_eq!(joining_service_url(Ok(String::new())), "");
         assert_eq!(
