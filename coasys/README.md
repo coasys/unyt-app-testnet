@@ -36,11 +36,14 @@ git submodule update --init --recursive
 # Set UNYT_RUST_TOOLCHAIN to another compatible installed version if necessary.
 nice -n 19 chrt -i 0 ionice -c3 bash coasys/build-linux.sh
 # Output: target/release/bundle/{deb,appimage}/
+# AppImage may be named Unyt_(Coasys_test)-x86_64.AppImage.
 # AppImage: chmod +x <file>.AppImage && <file>.AppImage
 # Or run unpackaged: target/release/coasys-unyt-testnet
 ```
 
-Node 22+ and Yarn Classic are required. `pkg-config` must find gtk+-3.0,
+Node 22+ and Yarn Classic are required. The script handles appimagetool rejecting
+owner-only permissions from a private checkout: it fixes only the staged AppDir
+then reruns the final packager, without weakening its permission checks. `pkg-config` must find gtk+-3.0,
 webkit2gtk-4.1, javascriptcoregtk-4.1, libsoup-3.0 and openssl; clang, compiler,
 linker, curl and patchelf must exist. On miguel these were present. Do not change
 the global Rust version or install system packages without Nico's approval.
@@ -79,6 +82,13 @@ At investigation time `/v1/info` on hosting-dev returned 404.
 
 These are source-confirmed UI labels/calls, not a completed GUI/network test.
 No live end-to-end approval has yet been verified with this desktop build.
+
+Build verified on miguel: native Linux x64 executable, Debian package and
+AppImage produced. The native release compiled in 14m49s with Rust1.96.1.
+No sudo package installs were needed. Rust pin/serialization/identity tests3,
+UI joining/signing/join-code tests77, and TypeScript check passed. The binaries
+are for internal use on this machine/newer compatible Linux, not a portable
+distribution guarantee for older glibc. GUI rendering was not tested.
 
 ## Why path A
 The provision shape already matches AD4M: `roles.alliance.membrane_proof` and
