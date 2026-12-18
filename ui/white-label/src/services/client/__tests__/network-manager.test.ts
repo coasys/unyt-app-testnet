@@ -290,7 +290,14 @@ describe("installApp", () => {
     await networkManager.installApp("Svc Net", "", {}, undefined, JOIN_URL);
 
     expect(fetchInfoMock).toHaveBeenCalledWith(JOIN_URL);
-    expect(startJoinMock).toHaveBeenCalledWith(JOIN_URL, "uhCAk_generated", {}, {});
+    expect(startJoinMock).toHaveBeenCalledWith(
+      JOIN_URL,
+      "uhCAk_generated",
+      {},
+      {
+        signTimestamp: expect.any(Function),
+      }
+    );
     expect(fetchProvisionMock).toHaveBeenCalledWith(JOIN_URL, "sess-1");
     // ensureAgentKey generated the key exactly once
     expect(invokedCommands().filter(c => c === BACKEND_COMMANDS.GENERATE_AGENT_KEY)).toHaveLength(
@@ -340,6 +347,7 @@ describe("installApp", () => {
       {},
       {
         network: "acme-net",
+        signTimestamp: expect.any(Function),
       }
     );
     expect(getStoredNetworkHappId(INSTALL_RESULT.installed_app_id)).toBe("acme-net");
@@ -397,7 +405,14 @@ describe("installApp", () => {
     await networkManager.installApp("Svc Net", "", {}, undefined, JOIN_URL);
 
     // Re-provisioned from the ready session and installed with the fresh proof.
-    expect(startJoinMock).toHaveBeenCalledWith(JOIN_URL, "uhCAk_existing", {}, {});
+    expect(startJoinMock).toHaveBeenCalledWith(
+      JOIN_URL,
+      "uhCAk_existing",
+      {},
+      {
+        signTimestamp: expect.any(Function),
+      }
+    );
     expect(fetchProvisionMock).toHaveBeenCalledWith(JOIN_URL, "sess-existing");
     expect(invokeMock).toHaveBeenCalledWith(BACKEND_COMMANDS.INSTALL_NETWORK_APP, {
       input: {

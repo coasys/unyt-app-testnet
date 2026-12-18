@@ -15,6 +15,7 @@ const { invokeMock, networkManagerMock } = await vi.hoisted(async () => {
       refreshNetworks: vi.fn(async () => []),
       tryReconnect: vi.fn(async () => ({ roles: {} })),
       installApp: vi.fn(),
+      signTimestamp: vi.fn(async () => "sig-b64"),
     },
   };
 });
