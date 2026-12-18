@@ -653,11 +653,10 @@ export class JoiningView extends SignalWatcher(LitElement) {
           this._claims,
           {
             ...(this.happId ? { network: this.happId } : {}),
-            ...(this._collectableMethods().includes("didit_with_email")
-              ? {
-                  signTimestamp: (ts, purpose) => networkManager.signTimestamp(ts, purpose),
-                }
-              : {}),
+            // Every join is signed, whatever the auth method: the joining
+            // service checks the agent key owns the join, so an unsigned
+            // join is only accepted with TESTNET_ALLOW_UNSIGNED_JOIN.
+            signTimestamp: (ts, purpose) => networkManager.signTimestamp(ts, purpose),
             ...(this.joinRecord ? { record: this.joinRecord } : {}),
           }
         );

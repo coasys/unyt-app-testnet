@@ -627,7 +627,11 @@ class NetworkManagerService {
           url,
           this._agentKey,
           {},
-          happId !== undefined ? { network: happId } : {}
+          {
+            ...(happId !== undefined ? { network: happId } : {}),
+            // Every join is signed, so the service never needs to accept an unsigned one.
+            signTimestamp: (ts, purpose) => this.signTimestamp(ts, purpose),
+          }
         );
       } catch (e: unknown) {
         if (e instanceof JoiningServiceError && e.code === "agent_already_joined") {

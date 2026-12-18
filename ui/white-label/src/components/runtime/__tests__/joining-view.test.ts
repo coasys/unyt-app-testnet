@@ -17,11 +17,14 @@ import { BACKEND_COMMANDS } from "../../../types/runtime";
  * wires these two together.
  */
 
-const { ensureAgentKeyMock, recoverAlreadyJoinedMock, invokeMock } = vi.hoisted(() => ({
-  ensureAgentKeyMock: vi.fn(),
-  recoverAlreadyJoinedMock: vi.fn(),
-  invokeMock: vi.fn(),
-}));
+const { ensureAgentKeyMock, recoverAlreadyJoinedMock, invokeMock, signTimestampMock } = vi.hoisted(
+  () => ({
+    signTimestampMock: vi.fn(),
+    ensureAgentKeyMock: vi.fn(),
+    recoverAlreadyJoinedMock: vi.fn(),
+    invokeMock: vi.fn(),
+  })
+);
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 
@@ -44,6 +47,7 @@ vi.mock("../../../services/client/network-manager", async () => {
     networkManager: {
       ensureAgentKey: ensureAgentKeyMock,
       recoverAlreadyJoined: recoverAlreadyJoinedMock,
+      signTimestamp: signTimestampMock,
       setSetupData: vi.fn(),
     },
   };
@@ -104,6 +108,7 @@ describe("joining-view, install routing", () => {
     vi.stubGlobal("fetch", fetchMock);
     ensureAgentKeyMock.mockReset().mockResolvedValue(AGENT);
     recoverAlreadyJoinedMock.mockReset();
+    signTimestampMock.mockReset().mockResolvedValue("sig-b64");
     invokeMock.mockReset();
     recordJoinEmailMock.mockReset().mockResolvedValue(undefined);
     saveJoinEmailMock.mockReset().mockResolvedValue(undefined);
@@ -161,6 +166,39 @@ describe("joining-view, install routing", () => {
       }),
     });
     expect(joiningService.state.get().phase).toBe("ready");
+  });
+
+  it("signs every join, even when the service offers no didit_with_email", async () => {
+    fetchMock
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => INFO_BODY })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ session: "sess-1", status: "ready" }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          roles: {
+            alliance: { membrane_proof: "p", dna_modifiers: { network_seed: "seed-x" } },
+          },
+        }),
+      });
+    invokeMock.mockResolvedValue({ installed_app_id: "net-1", port: 1234, token: [1] });
+
+    const el = await mountJoiningView();
+    await flush();
+    el.shadowRoot.querySelector(".submit-btn")!.click();
+    await flush();
+
+    expect(signTimestampMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ kind: "join" })
+    );
+    const body = JSON.parse(String(fetchMock.mock.calls[1]![1].body));
+    expect(body.signature).toBe("sig-b64");
+    expect(typeof body.timestamp).toBe("string");
   });
 
   it("a hard 409 on join recovers through networkManager.recoverAlreadyJoined", async () => {
