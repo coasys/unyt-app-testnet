@@ -10,8 +10,14 @@ API key is needed in **test-signer mode**. Reuse index#6's testnet provision sig
 
 - `GET /v1/info`: `{"happ":{"id":"coasys-dev-hf-1","name":"Coasys test"},"auth_methods":["email_code"],"roles":{"alliance":{"dna_hash":"uhC0kSOFiqDQVUnyp5S1p9jp0ht9jrMlht-UgGCHrvMTBfpiHWo_C","dna_modifiers":{"network_seed":"coasys-dev-hf-1","properties":{"progenitor_pubkey":"uhCAkRaI6Ncw-eT3g2egvADdzC2DYELcuJmdKN2nIqgR_MVVPXFib","joining_server_signer":"uhCAkNQsJqZDDNbrMkH9iCWDzLIwvK541Oxd1h1tBvoMcGLO4afgy"}}}},"network_config":{"bootstrap_url":"http://bootstrap.ad4m.dev:4433","relay_url":"http://bootstrap.ad4m.dev:4433","auth_server_url":"https://1-0-0-auth.unyt.co"}}`.
   Also `GET /v1/info/coasys-dev-hf-1` returning the same document; unknown scope -> 400 `unknown_network`. No proofs in public info. `network_name` optional.
-- `POST /v1/join`: `{agent_key,claims:{email},timestamp,signature,network?}`.
-  Validate Holochain agent key; verify ed25519 signature over UTF-8
+- `POST /v1/join`: `{agent_key,claims:{email},timestamp?,signature?,network?}`.
+  The app signs a join only when info offers `didit_with_email`; for plain
+  `email_code` it sends `{agent_key,claims:{email}}` with neither field. The index
+  accepts that unsigned body on a valid agent key (the email code proves the
+  address; provision admits only that key). A body with only one of the two, or a
+  bad signature, is rejected (400/403). `TESTNET_REQUIRE_SIGNED_JOIN=1` on the
+  index refuses unsigned joins. When signed: validate Holochain agent key; verify
+  ed25519 signature over UTF-8
   `join:${timestamp}:${claims.email}` with timestamp within 5 minutes. Signature
   is padded standard base64, timestamp RFC3339/ISO8601. The raw ed25519 public key
   is bytes 3..35 (32 bytes) inside the 39-byte decoded `uhCAk...` key.
